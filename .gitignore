@@ -1,0 +1,57 @@
+# ========================================================
+# StokTrack .gitignore (PHP + Apache + Laragon)
+# ========================================================
+
+# 1. Log runtime
+/storage/logs/*.log
+!/storage/logs/.gitkeep
+**/error_log
+**/access_log
+*.log
+
+# 2. Kredensial dan konfigurasi lokal
+.env
+.env.*
+!.env.example
+*.local.php
+
+# Tambahkan aturan ini HANYA jika aplikasi sudah
+# menggunakan konfigurasi lokal yang tidak dilacak Git:
+# /config/database.php
+
+# 3. Cache dan pengaturan IDE/editor
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
+*~
+
+# 4. Sampah sistem operasi
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+.DS_Store
+.Spotlight-V100
+.Trashes
+
+# 5. File backup dan temporer
+*.bak
+*.tmp
+*.temp
+*.sql~
+
+# 6. Dependensi Composer, jika digunakan
+/vendor/
+
+# 7. File hasil build, jika digunakan
+# /public/build/
+
+# File diagnostik lokal, tidak diunggah ke GitHub
+/public/test_db.php

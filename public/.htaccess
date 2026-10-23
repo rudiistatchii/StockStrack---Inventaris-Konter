@@ -1,0 +1,2 @@
+# Cegah directory listing di folder publik
+Options -Indexes

@@ -1,0 +1,8 @@
+# Lindungi folder internal dari akses langsung browser
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule ^(app|bin|config|views|docs|database|storage)/ - [F,L,NC]
+</IfModule>
+
+# Cegah directory listing (melihat isi file lewat browser)
+Options -Indexes
