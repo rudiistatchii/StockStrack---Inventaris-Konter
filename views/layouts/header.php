@@ -62,11 +62,10 @@ $currUser = $isAuth ? getCurrentUser() : null;
 
                 <div class="menu-heading">TRANSAKSI &amp; LAPORAN</div>
                 <nav class="sidebar-nav">
-                    <span class="nav-item nav-item-disabled" title="Tersedia pada Tahap 6">
+                    <a href="pembelian.php" class="nav-item <?= ($activeMenu ?? '') === 'pembelian' ? 'active' : '' ?>">
                         <?= function_exists('icon') ? icon('masuk', 'nav-icon', 17) : '' ?>
                         <span class="nav-text">Barang Masuk</span>
-                        <span class="nav-badge">Tahap 6</span>
-                    </span>
+                    </a>
                     <span class="nav-item nav-item-disabled" title="Tersedia pada Tahap 7">
                         <?= function_exists('icon') ? icon('penjualan', 'nav-icon', 17) : '' ?>
                         <span class="nav-text">Penjualan</span>
