@@ -13,8 +13,9 @@ require_once STOKTRACK_ROOT . '/app/helpers/session.php';
 require_once STOKTRACK_ROOT . '/app/helpers/response.php';
 require_once STOKTRACK_ROOT . '/app/middleware/auth.php';
 
-// Wajib login
+// Wajib login & peran manajerial (Admin / Pemilik Toko)
 requireAuth('login.php');
+requireAdmin('penjualan.php');
 
 $pdo = getDbConnection();
 $action = $_GET['action'] ?? '';

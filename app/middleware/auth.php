@@ -26,6 +26,21 @@ function requireAuth(string $loginUrl = 'login.php'): void
 }
 
 /**
+ * Wajibkan Pengguna Memiliki Peran Admin atau Superadmin
+ * Digunakan untuk membatasi halaman manajemen dan laporan sensitif agar tidak diakses role kasir.
+ *
+ * @param string $redirectUrl URL tujuan pengalihan jika bukan admin
+ */
+function requireAdmin(string $redirectUrl = 'index.php'): void
+{
+    requireAuth('login.php');
+    if (!isAdmin()) {
+        setFlash('error', 'Akses ditolak: Halaman ini hanya dapat diakses oleh Pemilik Toko atau Administrator.');
+        redirect($redirectUrl);
+    }
+}
+
+/**
  * Wajibkan Pengguna Belum Login (Guest Only)
  * Digunakan untuk halaman login agar user yang sudah login langsung dialihkan ke dashboard.
  *

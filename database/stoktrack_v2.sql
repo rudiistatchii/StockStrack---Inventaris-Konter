@@ -20,11 +20,13 @@ USE stoktrack_db;
 -- 1. PENGGUNA
 -- ============================================================
 CREATE TABLE IF NOT EXISTS pengguna (
-    id_pengguna   INT          NOT NULL AUTO_INCREMENT,
-    username      VARCHAR(50)  NOT NULL,
-    password_hash VARCHAR(255) NOT NULL,
-    nama_lengkap  VARCHAR(100) NOT NULL,
-    created_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    id_pengguna    INT          NOT NULL AUTO_INCREMENT,
+    username       VARCHAR(50)  NOT NULL,
+    password_hash  VARCHAR(255) NOT NULL,
+    nama_lengkap   VARCHAR(100) NOT NULL,
+    role           ENUM('superadmin', 'admin', 'kasir') NOT NULL DEFAULT 'kasir',
+    created_at     TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    terakhir_login DATETIME     NULL DEFAULT NULL,
 
     PRIMARY KEY (id_pengguna),
     UNIQUE KEY uq_username (username)
@@ -226,6 +228,38 @@ CREATE TABLE IF NOT EXISTS detail_penjualan (
   COMMENT='Rincian item per nota penjualan; stok diupdate PHP setelah INSERT';
 
 -- ============================================================
+-- 10. LOG STOK (Audit Trail Pergerakan Stok)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS log_stok (
+    id_log        INT          NOT NULL AUTO_INCREMENT,
+    id_varian     INT          NULL,
+    id_pengguna   INT          NULL,
+    kode_varian   VARCHAR(30)  NOT NULL,
+    nama_produk   VARCHAR(255) NOT NULL,
+    jenis_mutasi  ENUM('stok_awal', 'penyesuaian', 'pembelian', 'batal_pembelian', 'penjualan', 'batal_penjualan') NOT NULL,
+    stok_sebelum  INT          NOT NULL,
+    perubahan     INT          NOT NULL,
+    stok_sesudah  INT          NOT NULL,
+    referensi     VARCHAR(60)  NULL,
+    keterangan    TEXT         NULL,
+    created_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (id_log),
+    INDEX idx_log_varian   (id_varian),
+    INDEX idx_log_pengguna (id_pengguna),
+    INDEX idx_log_tanggal  (created_at),
+
+    CONSTRAINT fk_log_varian
+        FOREIGN KEY (id_varian) REFERENCES varian_barang (id_varian)
+        ON UPDATE CASCADE ON DELETE SET NULL,
+
+    CONSTRAINT fk_log_pengguna
+        FOREIGN KEY (id_pengguna) REFERENCES pengguna (id_pengguna)
+        ON UPDATE CASCADE ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  COMMENT='Audit trail riwayat perubahan stok fisik barang';
+
+-- ============================================================
 -- VIEW: Laporan Stok Lengkap
 -- ============================================================
 CREATE OR REPLACE VIEW vw_stok_barang AS
@@ -292,15 +326,10 @@ INSERT INTO supplier (nama_supplier, nama_kontak, no_telepon, alamat) VALUES
     ('Lainnya', NULL, NULL, 'Supplier umum / tidak tercatat');
 
 -- ============================================================
--- AKUN ADMIN DEFAULT
--- Username : firman
--- Password : admin123
---
--- PENTING: Hash di bawah hanya placeholder!
--- Sebelum login pertama kali, jalankan perintah ini di terminal:
---   php -r "echo password_hash('admin123', PASSWORD_BCRYPT);"
--- Lalu ganti nilai hash di bawah dengan hasilnya, atau
--- gunakan halaman setup.php yang akan dibuat di tahap berikutnya.
+-- AKUN DEFAULT SISTEM
+-- 1. Super Admin (Pemilik Toko): Username 'firman' | Password 'admin123'
+-- 2. Admin (Manajer Toko):        Username 'admin'  | Password 'admin123'
 -- ============================================================
-INSERT INTO pengguna (username, password_hash, nama_lengkap) VALUES
-    ('firman', '$2y$10$GANTI_DENGAN_HASH_DARI_PHP_PASSWORD_HASH', 'Firman');
+INSERT INTO pengguna (username, password_hash, nama_lengkap, role) VALUES
+    ('firman', '$2y$10$e7wbe/uHZ98FXJh08I2AouiI.mxQ0pXDobeYax9toxGlan3QrzCf2', 'Firman', 'superadmin'),
+    ('admin',  '$2y$10$e7wbe/uHZ98FXJh08I2AouiI.mxQ0pXDobeYax9toxGlan3QrzCf2', 'Administrator', 'admin');

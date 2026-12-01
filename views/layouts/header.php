@@ -46,47 +46,55 @@ $currUser = $isAuth ? getCurrentUser() : null;
 
                 <div class="menu-heading">MASTER DATA</div>
                 <nav class="sidebar-nav">
-                    <a href="kategori.php" class="nav-item <?= ($activeMenu ?? '') === 'kategori' ? 'active' : '' ?>">
-                        <?= function_exists('icon') ? icon('kategori', 'nav-icon', 17) : '' ?>
-                        <span class="nav-text">Kategori</span>
-                    </a>
-                    <a href="supplier.php" class="nav-item <?= ($activeMenu ?? '') === 'supplier' ? 'active' : '' ?>">
-                        <?= function_exists('icon') ? icon('supplier', 'nav-icon', 17) : '' ?>
-                        <span class="nav-text">Supplier</span>
-                    </a>
+                    <?php if (function_exists('isAdmin') && isAdmin()): ?>
+                        <a href="kategori.php" class="nav-item <?= ($activeMenu ?? '') === 'kategori' ? 'active' : '' ?>">
+                            <?= function_exists('icon') ? icon('kategori', 'nav-icon', 17) : '' ?>
+                            <span class="nav-text">Kategori</span>
+                        </a>
+                        <a href="supplier.php" class="nav-item <?= ($activeMenu ?? '') === 'supplier' ? 'active' : '' ?>">
+                            <?= function_exists('icon') ? icon('supplier', 'nav-icon', 17) : '' ?>
+                            <span class="nav-text">Supplier</span>
+                        </a>
+                    <?php endif; ?>
                     <a href="barang.php" class="nav-item <?= ($activeMenu ?? '') === 'barang' ? 'active' : '' ?>">
                         <?= function_exists('icon') ? icon('barang', 'nav-icon', 17) : '' ?>
-                        <span class="nav-text">Data Barang</span>
+                        <span class="nav-text"><?= (function_exists('isAdmin') && isAdmin()) ? 'Data Barang' : 'Cek Stok Barang' ?></span>
                     </a>
                 </nav>
 
                 <div class="menu-heading">TRANSAKSI &amp; LAPORAN</div>
                 <nav class="sidebar-nav">
-                    <a href="pembelian.php" class="nav-item <?= ($activeMenu ?? '') === 'pembelian' ? 'active' : '' ?>">
-                        <?= function_exists('icon') ? icon('masuk', 'nav-icon', 17) : '' ?>
-                        <span class="nav-text">Barang Masuk</span>
-                    </a>
-                    <span class="nav-item nav-item-disabled" title="Tersedia pada Tahap 7">
+                    <?php if (function_exists('isAdmin') && isAdmin()): ?>
+                        <a href="pembelian.php" class="nav-item <?= ($activeMenu ?? '') === 'pembelian' ? 'active' : '' ?>">
+                            <?= function_exists('icon') ? icon('masuk', 'nav-icon', 17) : '' ?>
+                            <span class="nav-text">Barang Masuk</span>
+                        </a>
+                    <?php endif; ?>
+                    <a href="penjualan.php" class="nav-item <?= ($activeMenu ?? '') === 'penjualan' ? 'active' : '' ?>">
                         <?= function_exists('icon') ? icon('penjualan', 'nav-icon', 17) : '' ?>
-                        <span class="nav-text">Penjualan</span>
-                        <span class="nav-badge">Tahap 7</span>
-                    </span>
-                    <span class="nav-item nav-item-disabled" title="Tersedia pada Tahap 8">
-                        <?= function_exists('icon') ? icon('laporan', 'nav-icon', 17) : '' ?>
-                        <span class="nav-text">Laporan Stok</span>
-                        <span class="nav-badge">Tahap 8</span>
-                    </span>
+                        <span class="nav-text">Penjualan (Kasir)</span>
+                    </a>
+                    <?php if (function_exists('isAdmin') && isAdmin()): ?>
+                        <a href="laporan.php" class="nav-item <?= ($activeMenu ?? '') === 'laporan' ? 'active' : '' ?>">
+                            <?= function_exists('icon') ? icon('laporan', 'nav-icon', 17) : '' ?>
+                            <span class="nav-text">Laporan &amp; Analisis</span>
+                        </a>
+                    <?php endif; ?>
                 </nav>
 
-                <?php if (function_exists('isAdmin') && isAdmin()): ?>
-                    <div class="menu-heading">PENGATURAN</div>
-                    <nav class="sidebar-nav">
+                <div class="menu-heading">PENGATURAN</div>
+                <nav class="sidebar-nav">
+                    <a href="profil.php" class="nav-item <?= ($activeMenu ?? '') === 'profil' ? 'active' : '' ?>">
+                        <?= function_exists('icon') ? icon('key', 'nav-icon', 17) : '' ?>
+                        <span class="nav-text">Profil &amp; Sandi</span>
+                    </a>
+                    <?php if (function_exists('isAdmin') && isAdmin()): ?>
                         <a href="pengguna.php" class="nav-item <?= ($activeMenu ?? '') === 'pengguna' ? 'active' : '' ?>">
                             <?= function_exists('icon') ? icon('user', 'nav-icon', 17) : '' ?>
                             <span class="nav-text">Manajemen Pengguna</span>
                         </a>
-                    </nav>
-                <?php endif; ?>
+                    <?php endif; ?>
+                </nav>
             </div>
 
             <div class="sidebar-footer">
@@ -115,7 +123,7 @@ $currUser = $isAuth ? getCurrentUser() : null;
                     <span class="env-badge <?= APP_ENV === 'development' ? 'env-dev' : 'env-prod' ?>">
                         <?= strtoupper(APP_ENV) ?>
                     </span>
-                    <div class="user-profile-pill" title="Username: <?= e($currUser['username'] ?? '') ?>">
+                    <a href="profil.php" class="user-profile-pill" style="text-decoration: none;" title="Buka Profil &amp; Ganti Sandi (<?= e($currUser['username'] ?? '') ?>)">
                         <span class="user-avatar"><?= function_exists('icon') ? icon('user', '', 15) : '' ?></span>
                         <div class="user-details">
                             <span class="user-name"><?= e($currUser['nama_lengkap'] ?? 'Firman') ?></span>
@@ -129,7 +137,7 @@ $currUser = $isAuth ? getCurrentUser() : null;
                             ?>
                             <span class="user-role"><?= $roleDisplay ?></span>
                         </div>
-                    </div>
+                    </a>
                     <form action="logout.php" method="POST" style="margin: 0; display: inline;">
                         <?= function_exists('csrfField') ? csrfField() : '' ?>
                         <button type="submit" class="btn-topbar-logout" title="Keluar dari sistem">
@@ -150,9 +158,12 @@ $currUser = $isAuth ? getCurrentUser() : null;
                     <?php endif; ?>
 
                     <?php if (hasFlash('success')): ?>
-                        <div class="alert alert-success">
-                            <?= function_exists('icon') ? icon('check', '', 18) : '' ?>
-                            <div><?= e(getFlash('success')) ?></div>
+                        <div class="alert alert-success alert-toast" role="status" aria-live="polite" data-auto-dismiss="4000">
+                            <span class="alert-toast-icon"><?= function_exists('icon') ? icon('check', '', 18) : '' ?></span>
+                            <div class="alert-toast-text"><?= e(getFlash('success')) ?></div>
+                            <button type="button" class="alert-toast-close" aria-label="Tutup notifikasi" title="Tutup">
+                                <?= function_exists('icon') ? icon('close', '', 16) : '&times;' ?>
+                            </button>
                         </div>
                     <?php endif; ?>
 

@@ -18,10 +18,12 @@ require_once STOKTRACK_ROOT . '/config/database.php';
 require_once STOKTRACK_ROOT . '/app/helpers/sanitize.php';
 require_once STOKTRACK_ROOT . '/app/helpers/session.php';
 require_once STOKTRACK_ROOT . '/app/helpers/response.php';
+require_once STOKTRACK_ROOT . '/app/helpers/stock_log.php';
 require_once STOKTRACK_ROOT . '/app/middleware/auth.php';
 
-// Wajib Login
+// Wajib Login & Peran Manajerial (Admin / Pemilik Toko)
 requireAuth('login.php');
+requireAdmin('penjualan.php');
 
 $currentUser = getCurrentUser();
 $pdo = getDbConnection();
@@ -168,6 +170,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $totalBelanja = array_sum(array_column($validItems, 'subtotal'));
         $idPengguna = (int) ($currentUser['id_pengguna'] ?? 1);
 
+        // Pastikan tabel audit log tersedia di luar transaksi
+        ensureStockLogTable($pdo);
+
         // 5. Eksekusi Transaksi Database Atomik (ACID)
         try {
             $pdo->beginTransaction();
@@ -193,6 +198,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 VALUES (?, ?, ?, ?)
             ");
 
+            $stmtLockVar = $pdo->prepare("
+                SELECT v.stok, v.kode_varian, v.nama_varian, b.nama_barang
+                FROM varian_barang v
+                JOIN barang b ON b.id_barang = v.id_barang
+                WHERE v.id_varian = ?
+                FOR UPDATE
+            ");
+
             $stmtUpdateStok = $pdo->prepare("
                 UPDATE varian_barang 
                 SET stok = stok + ?, 
@@ -203,6 +216,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $totalUnitMasuk = 0;
             foreach ($validItems as $item) {
+                $stmtLockVar->execute([$item['id_varian']]);
+                $varInfo = $stmtLockVar->fetch(PDO::FETCH_ASSOC);
+                if (!$varInfo) {
+                    throw new RuntimeException("Varian barang ID #{$item['id_varian']} tidak ditemukan.");
+                }
+
                 $stmtDetail->execute([
                     $idPembelian,
                     $item['id_varian'],
@@ -215,6 +234,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $item['harga_beli_satuan'],
                     $item['id_varian']
                 ]);
+
+                $stokSebelum = (int) $varInfo['stok'];
+                $stokSesudah = $stokSebelum + (int) $item['jumlah'];
+                recordStockLog(
+                    $pdo,
+                    (int) $item['id_varian'],
+                    $idPengguna,
+                    $varInfo['kode_varian'],
+                    $varInfo['nama_barang'] . ' - ' . $varInfo['nama_varian'],
+                    'pembelian',
+                    $stokSebelum,
+                    $stokSesudah,
+                    $kodePembelian,
+                    'Barang masuk dari faktur pembelian'
+                );
 
                 $totalUnitMasuk += $item['jumlah'];
             }
@@ -230,6 +264,97 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             error_log("[PEMBELIAN_ERROR] " . $e->getMessage());
             setFlash('error', "Gagal menyimpan transaksi barang masuk: " . $e->getMessage());
+            redirect('pembelian.php');
+        }
+    }
+
+    // B. BATALKAN TRANSAKSI PEMBELIAN (KF-14: ROLLBACK STOK AMAN)
+    if ($action === 'cancel') {
+        $idPembelian = (int) ($_POST['id_pembelian'] ?? 0);
+        if ($idPembelian <= 0) {
+            setFlash('error', 'ID transaksi pembelian tidak valid.');
+            redirect('pembelian.php');
+        }
+
+        $idPengguna = (int) ($currentUser['id_pengguna'] ?? 1);
+        ensureStockLogTable($pdo);
+
+        try {
+            $pdo->beginTransaction();
+
+            $stmtNota = $pdo->prepare("SELECT id_pembelian, kode_pembelian FROM pembelian WHERE id_pembelian = ? FOR UPDATE");
+            $stmtNota->execute([$idPembelian]);
+            $nota = $stmtNota->fetch(PDO::FETCH_ASSOC);
+
+            if (!$nota) {
+                throw new RuntimeException('Nota pembelian tidak ditemukan atau sudah dibatalkan sebelumnya.');
+            }
+
+            $stmtDet = $pdo->prepare("SELECT id_varian, jumlah FROM detail_pembelian WHERE id_pembelian = ?");
+            $stmtDet->execute([$idPembelian]);
+            $items = $stmtDet->fetchAll(PDO::FETCH_ASSOC);
+
+            $stmtLockVar = $pdo->prepare("
+                SELECT v.stok, v.kode_varian, v.nama_varian, b.nama_barang
+                FROM varian_barang v
+                JOIN barang b ON b.id_barang = v.id_barang
+                WHERE v.id_varian = ?
+                FOR UPDATE
+            ");
+            $stmtRollbackStok = $pdo->prepare("
+                UPDATE varian_barang
+                SET stok = stok - ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id_varian = ? AND stok >= ?
+            ");
+
+            foreach ($items as $it) {
+                $idVar = (int) $it['id_varian'];
+                $qty   = (int) $it['jumlah'];
+
+                $stmtLockVar->execute([$idVar]);
+                $varInfo = $stmtLockVar->fetch(PDO::FETCH_ASSOC);
+
+                if (!$varInfo || (int) $varInfo['stok'] < $qty) {
+                    $namaLabel = $varInfo ? ($varInfo['nama_barang'] . ' - ' . $varInfo['nama_varian']) : ("Varian #{$idVar}");
+                    $sisa = $varInfo ? (int) $varInfo['stok'] : 0;
+                    throw new RuntimeException("Nota '{$nota['kode_pembelian']}' tidak dapat dibatalkan karena stok '{$namaLabel}' sudah berkurang/terjual (Sisa stok: {$sisa}, qty faktur: {$qty}).");
+                }
+
+                $stmtRollbackStok->execute([$qty, $idVar, $qty]);
+                if ($stmtRollbackStok->rowCount() === 0) {
+                    throw new RuntimeException("Gagal mengurangi stok pada pembatalan faktur '{$nota['kode_pembelian']}'.");
+                }
+
+                $stokSebelum = (int) $varInfo['stok'];
+                recordStockLog(
+                    $pdo,
+                    $idVar,
+                    $idPengguna,
+                    $varInfo['kode_varian'],
+                    $varInfo['nama_barang'] . ' - ' . $varInfo['nama_varian'],
+                    'batal_pembelian',
+                    $stokSebelum,
+                    $stokSebelum - $qty,
+                    $nota['kode_pembelian'],
+                    'Pembatalan nota pembelian (stok dikembalikan)'
+                );
+            }
+
+            $pdo->prepare("DELETE FROM detail_pembelian WHERE id_pembelian = ?")->execute([$idPembelian]);
+            $pdo->prepare("DELETE FROM pembelian WHERE id_pembelian = ?")->execute([$idPembelian]);
+
+            $pdo->commit();
+
+            setFlash('success', "Nota pembelian '{$nota['kode_pembelian']}' berhasil dibatalkan dan stok barang telah disesuaikan kembali.");
+            redirect('pembelian.php');
+
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            error_log("[PEMBELIAN_CANCEL_ERROR] " . $e->getMessage());
+            setFlash('error', $e->getMessage());
             redirect('pembelian.php');
         }
     }
@@ -435,7 +560,7 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                     <th style="text-align: center;">Item &amp; Kuantitas</th>
                     <th style="text-align: right;">Total Biaya Belanja</th>
                     <th>Dicatat Oleh</th>
-                    <th style="text-align: center; width: 100px;">Aksi</th>
+                    <th style="text-align: center; width: 150px;">Aksi</th>
                 </tr>
             </thead>
             <tbody>
@@ -482,14 +607,24 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                                 </span>
                             </td>
                             <td style="text-align: center;">
-                                <button 
-                                    type="button" 
-                                    class="btn btn-secondary btn-sm"
-                                    onclick="openDetailModal(<?= (int)$p['id_pembelian'] ?>)"
-                                    title="Lihat Rincian Faktur Pembelian"
-                                >
-                                    <?= icon('view', '', 13) ?> Detail
-                                </button>
+                                <div class="action-btns" style="justify-content: center;">
+                                    <button 
+                                        type="button" 
+                                        class="btn btn-secondary btn-sm"
+                                        onclick="openDetailModal(<?= (int)$p['id_pembelian'] ?>)"
+                                        title="Lihat Rincian Faktur Pembelian"
+                                    >
+                                        <?= icon('view', '', 13) ?> Detail
+                                    </button>
+                                    <button 
+                                        type="button" 
+                                        class="btn btn-danger btn-sm"
+                                        onclick="confirmCancelPembelian(<?= (int)$p['id_pembelian'] ?>, <?= htmlspecialchars(json_encode($p['kode_pembelian']), ENT_QUOTES, 'UTF-8') ?>)"
+                                        title="Batalkan Faktur &amp; Kembalikan Stok"
+                                    >
+                                        <?= icon('delete', '', 13) ?>
+                                    </button>
+                                </div>
                             </td>
                         </tr>
                     <?php endforeach; ?>
@@ -703,9 +838,51 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                 </p>
             <?php endif; ?>
         </div>
-        <div class="modal-footer">
+        <div class="modal-footer" style="justify-content: space-between;">
+            <?php if ($detailNota): ?>
+                <button 
+                    type="button" 
+                    class="btn btn-danger btn-sm" 
+                    onclick="closeModal('modalDetailPembelian'); confirmCancelPembelian(<?= (int)$detailNota['id_pembelian'] ?>, <?= htmlspecialchars(json_encode($detailNota['kode_pembelian']), ENT_QUOTES, 'UTF-8') ?>)"
+                >
+                    <?= icon('delete', '', 13) ?> Batalkan Faktur Ini
+                </button>
+            <?php else: ?>
+                <span></span>
+            <?php endif; ?>
             <button type="button" class="btn btn-secondary" onclick="closeModal('modalDetailPembelian')">Tutup</button>
         </div>
+    </div>
+</div>
+
+<!-- ======================================================================= -->
+<!-- MODAL KONFIRMASI BATALKAN FAKTUR PEMBELIAN (KF-14)                     -->
+<!-- ======================================================================= -->
+<div class="modal-overlay" id="modalCancelPembelian">
+    <div class="modal-dialog">
+        <form action="pembelian.php?action=cancel" method="POST">
+            <?= csrfField() ?>
+            <input type="hidden" id="cancel_pembelian_id" name="id_pembelian" value="">
+            <div class="modal-header">
+                <h3 class="modal-title"><?= icon('alert', '', 15) ?> Batalkan Faktur Pembelian</h3>
+                <button type="button" class="modal-close" onclick="closeModal('modalCancelPembelian')">&times;</button>
+            </div>
+            <div class="modal-body">
+                <p style="font-size: 14px; margin-bottom: 12px;">
+                    Apakah Anda yakin ingin membatalkan faktur pembelian <strong id="cancel_pembelian_kode" style="font-family: monospace;"></strong>?
+                </p>
+                <div class="alert alert-warning" style="margin-bottom: 0;">
+                    <?= icon('alert', '', 18) ?>
+                    <div>
+                        Pembatalan akan otomatis <strong>mengurangi stok fisik</strong> sesuai jumlah yang diterima di faktur ini. Pembatalan ditolak jika stok saat ini sudah terlanjur terjual.
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" onclick="closeModal('modalCancelPembelian')">Kembali</button>
+                <button type="submit" class="btn btn-danger">Ya, Batalkan Faktur</button>
+            </div>
+        </form>
     </div>
 </div>
 
@@ -718,6 +895,16 @@ const VARIANTS_DATA = <?= json_encode($listVarian, JSON_HEX_TAG | JSON_HEX_AMP |
 
 let purchaseRowCounter = 0;
 
+function escapeHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 function formatRupiahJs(num) {
     return 'Rp ' + Math.round(num).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".");
 }
@@ -725,8 +912,8 @@ function formatRupiahJs(num) {
 function renderPurchaseRowHTML(index) {
     let optionsHTML = '<option value="">-- Pilih Varian Produk --</option>';
     VARIANTS_DATA.forEach(v => {
-        const label = `${v.nama_barang} — ${v.nama_varian} (${v.kode_varian}) [Stok: ${v.stok}]`;
-        optionsHTML += `<option value="${v.id_varian}" data-last-price="${Math.round(v.harga_beli_terakhir)}">${label}</option>`;
+        const label = escapeHtml(`${v.nama_barang} — ${v.nama_varian} (${v.kode_varian}) [Stok: ${v.stok}]`);
+        optionsHTML += `<option value="${parseInt(v.id_varian)}" data-last-price="${Math.round(v.harga_beli_terakhir)}">${label}</option>`;
     });
 
     return `
@@ -888,6 +1075,12 @@ function openDetailModal(idPembelian) {
     window.location.href = `pembelian.php?view_detail=${idPembelian}`;
 }
 
+function confirmCancelPembelian(idPembelian, kode) {
+    document.getElementById('cancel_pembelian_id').value = idPembelian;
+    document.getElementById('cancel_pembelian_kode').textContent = kode;
+    document.getElementById('modalCancelPembelian').classList.add('active');
+}
+
 function closeModal(id) {
     const el = document.getElementById(id);
     if (el) el.classList.remove('active');
@@ -906,7 +1099,7 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 
 window.addEventListener('click', function(e) {
-    ['modalCreatePembelian', 'modalDetailPembelian'].forEach(function(modalId) {
+    ['modalCreatePembelian', 'modalDetailPembelian', 'modalCancelPembelian'].forEach(function(modalId) {
         const el = document.getElementById(modalId);
         if (e.target === el) {
             closeModal(modalId);

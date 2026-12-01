@@ -11,24 +11,107 @@ require_once STOKTRACK_ROOT . '/config/database.php';
 require_once STOKTRACK_ROOT . '/app/helpers/sanitize.php';
 require_once STOKTRACK_ROOT . '/app/helpers/session.php';
 require_once STOKTRACK_ROOT . '/app/helpers/response.php';
+require_once STOKTRACK_ROOT . '/app/helpers/stock_log.php';
 require_once STOKTRACK_ROOT . '/app/middleware/auth.php';
 
 // Wajib login
 requireAuth('login.php');
 
+$currentUser = getCurrentUser();
+$isUserAdmin = function_exists('isAdmin') && isAdmin();
+$callerUserId = (int) ($currentUser['id_pengguna'] ?? 1);
 $pdo = getDbConnection();
 $action = $_GET['action'] ?? '';
+
+/**
+ * Bangkitkan kode barang otomatis berdasarkan prefix kategori (misal: CSG-0001)
+ */
+function generateKodeBarangAuto(PDO $pdo, int $idKategori): string
+{
+    $stmtKat = $pdo->prepare("SELECT nama_kategori FROM kategori WHERE id_kategori = ?");
+    $stmtKat->execute([$idKategori]);
+    $namaKat = strtoupper(trim((string) $stmtKat->fetchColumn()));
+
+    $prefixMap = [
+        'CASING'     => 'CSG',
+        'CHARGER'    => 'CHR',
+        'KABEL DATA' => 'KBL',
+        'HANDPHONE'  => 'HP',
+        'AKSESORIS'  => 'AKS',
+    ];
+
+    if (isset($prefixMap[$namaKat])) {
+        $prefix = $prefixMap[$namaKat];
+    } else {
+        $cleanLetters = preg_replace('/[^A-Z]/', '', $namaKat);
+        $prefix = $cleanLetters !== '' ? substr($cleanLetters, 0, 3) : 'BRG';
+    }
+
+    $stmtLast = $pdo->prepare("SELECT kode_barang FROM barang WHERE kode_barang LIKE ? ORDER BY id_barang DESC LIMIT 1");
+    $stmtLast->execute([$prefix . '-%']);
+    $lastCode = $stmtLast->fetchColumn();
+
+    $nextSeq = 1;
+    if ($lastCode && preg_match('/-(\d+)$/', (string) $lastCode, $m)) {
+        $nextSeq = (int) $m[1] + 1;
+    }
+
+    do {
+        $candidate = sprintf('%s-%04d', $prefix, $nextSeq);
+        $chk = $pdo->prepare("SELECT COUNT(*) FROM barang WHERE kode_barang = ?");
+        $chk->execute([$candidate]);
+        if ((int) $chk->fetchColumn() === 0) {
+            return $candidate;
+        }
+        $nextSeq++;
+    } while ($nextSeq < 99999);
+
+    return $prefix . '-' . strtoupper(substr(bin2hex(random_bytes(3)), 0, 6));
+}
+
+/**
+ * Bangkitkan kode varian otomatis dari kode barang induk (misal: CSG-0001-01)
+ */
+function generateKodeVarianAuto(PDO $pdo, string $kodeBarang, array $excludeCodes = []): string
+{
+    $seq = 1;
+    while ($seq <= 999) {
+        $suffix = sprintf('-%02d', $seq);
+        $maxPrefixLen = 30 - strlen($suffix);
+        $candidate = mb_substr($kodeBarang, 0, $maxPrefixLen) . $suffix;
+        $seq++;
+
+        if (in_array($candidate, $excludeCodes, true)) {
+            continue;
+        }
+        $chk = $pdo->prepare("SELECT COUNT(*) FROM varian_barang WHERE kode_varian = ?");
+        $chk->execute([$candidate]);
+        if ((int) $chk->fetchColumn() === 0) {
+            return $candidate;
+        }
+    }
+    return mb_substr($kodeBarang, 0, 22) . '-' . strtoupper(substr(bin2hex(random_bytes(3)), 0, 6));
+}
 
 // =========================================================================
 // 1. PROSES FORM (POST: CREATE, UPDATE, DELETE BARANG & VARIAN)
 // =========================================================================
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    // Batasi mutasi master data hanya untuk Admin / Pemilik Toko (Kasir read-only)
+    if (!$isUserAdmin) {
+        setFlash('error', 'Akses ditolak: Role Kasir hanya diperbolehkan melihat data stok dan tidak berhak mengubah master barang atau harga.');
+        redirect('barang.php');
+    }
+
     // Validasi Keamanan Token CSRF
     $token = $_POST['csrf_token'] ?? null;
     if (!verifyCsrfToken($token)) {
         setFlash('error', 'Sesi formulir tidak valid atau telah kedaluwarsa. Silakan coba lagi.');
         redirect('barang.php');
     }
+
+    // Pastikan tabel log mutasi stok siap sebelum mulai transaksi
+    ensureStockLogTable($pdo);
 
     // A. TAMBAH BARANG BARU (DENGAN OPSIONAL VARIAN PERTAMA)
     if ($action === 'create') {
@@ -46,23 +129,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $rawStokAwal  = cleanInput($_POST['stok_awal'] ?? '0');
 
         // --- 2. Validasi Server-Side: Data Master Barang ---
-        if ($kodeBarang === '' || $namaBarang === '') {
-            setFlash('error', 'Kode barang dan nama produk wajib diisi.');
-            redirect('barang.php');
-        }
-
-        if (mb_strlen($kodeBarang) > 30) {
-            setFlash('error', 'Kode barang maksimal 30 karakter.');
-            redirect('barang.php');
-        }
-
-        if (!preg_match('/^[A-Z0-9\-_]+$/', $kodeBarang)) {
-            setFlash('error', 'Kode barang hanya boleh berisi huruf, angka, tanda hubung (-), atau garis bawah (_).');
-            redirect('barang.php');
-        }
-
-        if (mb_strlen($namaBarang) > 150) {
-            setFlash('error', 'Nama produk maksimal 150 karakter.');
+        if ($namaBarang === '') {
+            setFlash('error', 'Nama produk wajib diisi.');
             redirect('barang.php');
         }
 
@@ -79,11 +147,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             redirect('barang.php');
         }
 
-        // Cek duplikasi kode_barang (Constraint UNIQUE uq_kode_barang)
-        $checkKode = $pdo->prepare("SELECT COUNT(*) FROM barang WHERE kode_barang = ?");
-        $checkKode->execute([$kodeBarang]);
-        if ((int) $checkKode->fetchColumn() > 0) {
-            setFlash('error', "Kode barang '{$kodeBarang}' sudah terdaftar. Gunakan kode barang lain.");
+        // Auto-generate kode barang jika dikosongkan
+        if ($kodeBarang === '') {
+            $kodeBarang = generateKodeBarangAuto($pdo, $idKategori);
+        } else {
+            if (mb_strlen($kodeBarang) > 30) {
+                setFlash('error', 'Kode barang maksimal 30 karakter.');
+                redirect('barang.php');
+            }
+
+            if (!preg_match('/^[A-Z0-9\-_]+$/', $kodeBarang)) {
+                setFlash('error', 'Kode barang hanya boleh berisi huruf, angka, tanda hubung (-), atau garis bawah (_).');
+                redirect('barang.php');
+            }
+
+            // Cek duplikasi kode_barang (Constraint UNIQUE uq_kode_barang)
+            $checkKode = $pdo->prepare("SELECT COUNT(*) FROM barang WHERE kode_barang = ?");
+            $checkKode->execute([$kodeBarang]);
+            if ((int) $checkKode->fetchColumn() > 0) {
+                setFlash('error', "Kode barang '{$kodeBarang}' sudah terdaftar. Gunakan kode barang lain.");
+                redirect('barang.php');
+            }
+        }
+
+        if (mb_strlen($namaBarang) > 150) {
+            setFlash('error', 'Nama produk maksimal 150 karakter.');
             redirect('barang.php');
         }
 
@@ -279,6 +367,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $pv['stok_awal'],
                         $pv['stok_minimum']
                     ]);
+                    $newVarId = (int) $pdo->lastInsertId();
+                    if ($pv['stok_awal'] > 0) {
+                        recordStockLog(
+                            $pdo,
+                            $newVarId,
+                            $callerUserId,
+                            $pv['kode_varian'],
+                            $namaBarang . ' - ' . $pv['nama_varian'],
+                            'stok_awal',
+                            0,
+                            $pv['stok_awal'],
+                            $kodeBarang,
+                            'Input stok awal saat pembuatan produk'
+                        );
+                    }
                 }
             }
 
@@ -409,6 +512,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $idBarang
             ]);
 
+            if ($updateStokSingle) {
+                $stmtOldStok = $pdo->prepare("SELECT kode_varian, nama_varian, stok FROM varian_barang WHERE id_varian = ? AND id_barang = ?");
+                $stmtOldStok->execute([$singleVarianId, $idBarang]);
+                $oldVarRow = $stmtOldStok->fetch(PDO::FETCH_ASSOC);
+            }
+
             if ($updateSingleVarian && $updateStokSingle) {
                 $stmtVarSingle = $pdo->prepare("
                     UPDATE varian_barang 
@@ -430,6 +539,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     WHERE id_varian = ? AND id_barang = ?
                 ");
                 $stmtVarStok->execute([$stokSingle, $singleVarianId, $idBarang]);
+            }
+
+            if ($updateStokSingle && !empty($oldVarRow) && (int) $oldVarRow['stok'] !== $stokSingle) {
+                recordStockLog(
+                    $pdo,
+                    $singleVarianId,
+                    $callerUserId,
+                    $oldVarRow['kode_varian'],
+                    $namaBarang . ' - ' . $oldVarRow['nama_varian'],
+                    'penyesuaian',
+                    (int) $oldVarRow['stok'],
+                    $stokSingle,
+                    $kodeBarang,
+                    'Penyesuaian stok via edit produk'
+                );
             }
 
             $pdo->commit();
@@ -520,14 +644,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $rawStokMin   = cleanInput($_POST['stok_minimum'] ?? '5');
         $rawStokAwal  = cleanInput($_POST['stok_awal'] ?? '0');
 
-        if ($idBarang <= 0 || $kodeVarian === '' || $namaVarian === '') {
-            setFlash('error', 'Kode varian dan nama varian wajib diisi.');
+        if ($idBarang <= 0 || $namaVarian === '') {
+            setFlash('error', 'Nama varian wajib diisi.');
             redirect('barang.php?detail_id=' . $idBarang);
         }
 
-        if (mb_strlen($kodeVarian) > 30) {
-            setFlash('error', 'Kode varian maksimal 30 karakter.');
-            redirect('barang.php?detail_id=' . $idBarang);
+        // Ambil info barang induk untuk auto-generate kode & audit log
+        $stmtInduk = $pdo->prepare("SELECT kode_barang, nama_barang FROM barang WHERE id_barang = ?");
+        $stmtInduk->execute([$idBarang]);
+        $indukBarang = $stmtInduk->fetch(PDO::FETCH_ASSOC);
+
+        if (!$indukBarang) {
+            setFlash('error', 'Data produk master tidak ditemukan.');
+            redirect('barang.php');
+        }
+
+        if ($kodeVarian === '') {
+            $kodeVarian = generateKodeVarianAuto($pdo, $indukBarang['kode_barang']);
+        } else {
+            if (mb_strlen($kodeVarian) > 30) {
+                setFlash('error', 'Kode varian maksimal 30 karakter.');
+                redirect('barang.php?detail_id=' . $idBarang);
+            }
+            if (!preg_match('/^[A-Z0-9\-_]+$/', $kodeVarian)) {
+                setFlash('error', 'Kode varian hanya boleh berisi huruf, angka, tanda hubung (-), atau garis bawah (_).');
+                redirect('barang.php?detail_id=' . $idBarang);
+            }
+            // Cek duplikasi kode_varian di seluruh sistem
+            $checkKode = $pdo->prepare("SELECT COUNT(*) FROM varian_barang WHERE kode_varian = ?");
+            $checkKode->execute([$kodeVarian]);
+            if ((int) $checkKode->fetchColumn() > 0) {
+                setFlash('error', "Kode varian '{$kodeVarian}' sudah digunakan. Gunakan kode lain.");
+                redirect('barang.php?detail_id=' . $idBarang);
+            }
         }
 
         if (mb_strlen($namaVarian) > 100) {
@@ -553,14 +702,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         $stokAwal = (int) $rawStokAwal;
 
-        // Cek duplikasi kode_varian di seluruh sistem
-        $checkKode = $pdo->prepare("SELECT COUNT(*) FROM varian_barang WHERE kode_varian = ?");
-        $checkKode->execute([$kodeVarian]);
-        if ((int) $checkKode->fetchColumn() > 0) {
-            setFlash('error', "Kode varian '{$kodeVarian}' sudah digunakan. Gunakan kode lain.");
-            redirect('barang.php?detail_id=' . $idBarang);
-        }
-
         // Cek duplikasi nama_varian untuk barang yang sama
         $checkNama = $pdo->prepare("SELECT COUNT(*) FROM varian_barang WHERE id_barang = ? AND LOWER(nama_varian) = LOWER(?)");
         $checkNama->execute([$idBarang, $namaVarian]);
@@ -570,6 +711,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         try {
+            $pdo->beginTransaction();
+
             $stmt = $pdo->prepare("
                 INSERT INTO varian_barang (id_barang, kode_varian, nama_varian, harga_beli_terakhir, harga_jual, stok, stok_minimum)
                 VALUES (?, ?, ?, 0.00, ?, ?, ?)
@@ -582,11 +725,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $stokAwal,
                 $stokMin
             ]);
+            $newVarId = (int) $pdo->lastInsertId();
 
-            setFlash('success', "Varian '{$namaVarian}' berhasil ditambahkan ke produk.");
+            if ($stokAwal > 0) {
+                recordStockLog(
+                    $pdo,
+                    $newVarId,
+                    $callerUserId,
+                    $kodeVarian,
+                    $indukBarang['nama_barang'] . ' - ' . $namaVarian,
+                    'stok_awal',
+                    0,
+                    $stokAwal,
+                    $kodeVarian,
+                    'Stok awal saat penambahan varian baru'
+                );
+            }
+
+            $pdo->commit();
+
+            setFlash('success', "Varian '{$namaVarian}' ({$kodeVarian}) berhasil ditambahkan ke produk.");
             redirect('barang.php?detail_id=' . $idBarang);
 
         } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
             error_log("[VARIAN_CREATE_ERROR] " . $e->getMessage() . " | " . $e->getFile() . ":" . $e->getLine());
             setFlash('error', 'Terjadi kesalahan sistem saat menambahkan varian barang.');
             redirect('barang.php?detail_id=' . $idBarang);
@@ -663,6 +827,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         try {
+            $pdo->beginTransaction();
+
+            $stmtOld = $pdo->prepare("
+                SELECT v.stok, v.kode_varian, v.nama_varian, b.nama_barang
+                FROM varian_barang v
+                JOIN barang b ON b.id_barang = v.id_barang
+                WHERE v.id_varian = ? AND v.id_barang = ?
+                FOR UPDATE
+            ");
+            $stmtOld->execute([$idVarian, $idBarang]);
+            $oldVarData = $stmtOld->fetch(PDO::FETCH_ASSOC);
+
             if ($updateStok) {
                 $stmt = $pdo->prepare("
                     UPDATE varian_barang 
@@ -678,6 +854,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $idVarian,
                     $idBarang
                 ]);
+
+                if ($oldVarData && (int) $oldVarData['stok'] !== $stokBaru) {
+                    recordStockLog(
+                        $pdo,
+                        $idVarian,
+                        $callerUserId,
+                        $kodeVarian,
+                        $oldVarData['nama_barang'] . ' - ' . $namaVarian,
+                        'penyesuaian',
+                        (int) $oldVarData['stok'],
+                        $stokBaru,
+                        $kodeVarian,
+                        'Penyesuaian stok via edit varian'
+                    );
+                }
             } else {
                 $stmt = $pdo->prepare("
                     UPDATE varian_barang 
@@ -694,10 +885,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ]);
             }
 
+            $pdo->commit();
+
             setFlash('success', "Harga dan data varian '{$namaVarian}' berhasil diperbarui.");
             redirect('barang.php?detail_id=' . $idBarang);
 
         } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
             error_log("[VARIAN_UPDATE_ERROR] " . $e->getMessage() . " | " . $e->getFile() . ":" . $e->getLine());
             setFlash('error', 'Terjadi kesalahan sistem saat memperbarui varian.');
             redirect('barang.php?detail_id=' . $idBarang);
@@ -722,16 +918,84 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $stokBaru = (int) $rawStok;
 
         try {
+            $pdo->beginTransaction();
+
+            $stmtOld = $pdo->prepare("
+                SELECT v.stok, v.kode_varian, v.nama_varian, b.nama_barang
+                FROM varian_barang v
+                JOIN barang b ON b.id_barang = v.id_barang
+                WHERE v.id_varian = ?
+                FOR UPDATE
+            ");
+            $stmtOld->execute([$idVarian]);
+            $oldVar = $stmtOld->fetch(PDO::FETCH_ASSOC);
+
             $stmt = $pdo->prepare("UPDATE varian_barang SET stok = ? WHERE id_varian = ?");
             $stmt->execute([$stokBaru, $idVarian]);
+
+            if ($oldVar && (int) $oldVar['stok'] !== $stokBaru) {
+                recordStockLog(
+                    $pdo,
+                    $idVarian,
+                    $callerUserId,
+                    $oldVar['kode_varian'],
+                    $oldVar['nama_barang'] . ' - ' . $oldVar['nama_varian'],
+                    'penyesuaian',
+                    (int) $oldVar['stok'],
+                    $stokBaru,
+                    $oldVar['kode_varian'],
+                    'Stok opname cepat'
+                );
+            }
+
+            $pdo->commit();
 
             setFlash('success', "Stok fisik varian berhasil diperbarui menjadi {$stokBaru} unit.");
             redirect('barang.php' . ($idBarang > 0 ? '?detail_id=' . $idBarang : ''));
         } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
             error_log("[STOK_ADJUST_ERROR] " . $e->getMessage() . " | " . $e->getFile() . ":" . $e->getLine());
             setFlash('error', 'Terjadi kesalahan sistem saat memperbarui stok varian.');
             redirect('barang.php' . ($idBarang > 0 ? '?detail_id=' . $idBarang : ''));
         }
+    }
+
+    // G. HAPUS VARIAN TUNGGAL (JIKA BELUM PERNAH DIPAKAI DI TRANSAKSI)
+    if ($action === 'delete_variant') {
+        $idVarian = (int) ($_POST['id_varian'] ?? 0);
+        $idBarang = (int) ($_POST['id_barang'] ?? 0);
+
+        if ($idVarian <= 0 || $idBarang <= 0) {
+            setFlash('error', 'ID varian atau ID produk tidak valid.');
+            redirect('barang.php' . ($idBarang > 0 ? '?detail_id=' . $idBarang : ''));
+        }
+
+        $stmtVar = $pdo->prepare("SELECT kode_varian, nama_varian FROM varian_barang WHERE id_varian = ? AND id_barang = ?");
+        $stmtVar->execute([$idVarian, $idBarang]);
+        $targetVar = $stmtVar->fetch(PDO::FETCH_ASSOC);
+
+        if (!$targetVar) {
+            setFlash('error', 'Data varian tidak ditemukan.');
+            redirect('barang.php?detail_id=' . $idBarang);
+        }
+
+        $cekBeli = $pdo->prepare("SELECT COUNT(*) FROM detail_pembelian WHERE id_varian = ?");
+        $cekBeli->execute([$idVarian]);
+        $cekJual = $pdo->prepare("SELECT COUNT(*) FROM detail_penjualan WHERE id_varian = ?");
+        $cekJual->execute([$idVarian]);
+
+        if ((int) $cekBeli->fetchColumn() > 0 || (int) $cekJual->fetchColumn() > 0) {
+            setFlash('error', "Varian '{$targetVar['nama_varian']}' ({$targetVar['kode_varian']}) tidak dapat dihapus karena sudah memiliki riwayat transaksi pembelian/penjualan.");
+            redirect('barang.php?detail_id=' . $idBarang);
+        }
+
+        $delStmt = $pdo->prepare("DELETE FROM varian_barang WHERE id_varian = ? AND id_barang = ?");
+        $delStmt->execute([$idVarian, $idBarang]);
+
+        setFlash('success', "Varian '{$targetVar['nama_varian']}' ({$targetVar['kode_varian']}) berhasil dihapus.");
+        redirect('barang.php?detail_id=' . $idBarang);
     }
 }
 
@@ -812,19 +1076,25 @@ if ($detailId > 0) {
 }
 
 $activeMenu = 'barang';
-$pageTitle = 'Master Data Barang';
+$pageTitle = $isUserAdmin ? 'Master Data Barang' : 'Cek Stok Barang';
 require STOKTRACK_ROOT . '/views/layouts/header.php';
 ?>
 
 <div class="card">
     <div class="card-header-flex">
         <div class="page-title-group">
-            <h1><?= icon('barang', '', 20) ?> Master Data Produk &amp; Aksesoris</h1>
-            <p>Kelola produk master handphone, casing, charger, dan kabel data beserta variasi spesifikasinya.</p>
+            <h1><?= icon('barang', '', 20) ?> <?= $isUserAdmin ? 'Master Data Produk &amp; Aksesoris' : 'Daftar Produk &amp; Ketersediaan Stok' ?></h1>
+            <p>
+                <?= $isUserAdmin
+                    ? 'Kelola produk master handphone, casing, charger, dan kabel data beserta variasi spesifikasinya.'
+                    : 'Pantau daftar produk, varian warna/model, harga jual terbaru, dan sisa stok fisik di toko.' ?>
+            </p>
         </div>
-        <button type="button" class="btn" onclick="openCreateModal()">
-            <?= icon('plus', '', 14) ?> Tambah Barang Baru
-        </button>
+        <?php if ($isUserAdmin): ?>
+            <button type="button" class="btn" onclick="openCreateModal()">
+                <?= icon('plus', '', 14) ?> Tambah Barang Baru
+            </button>
+        <?php endif; ?>
     </div>
 
     <!-- Filter & Pencarian -->
@@ -880,7 +1150,9 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                                 <div class="empty-state-desc">
                                     <?= ($searchQuery !== '' || $filterKategori > 0) ? 'Tidak ada produk yang cocok dengan kriteria pencarian.' : 'Belum ada produk yang didaftarkan ke inventaris.' ?>
                                 </div>
-                                <button type="button" class="btn btn-sm" onclick="openCreateModal()"><?= icon('plus', '', 13) ?> Tambah Produk Pertama</button>
+                                <?php if ($isUserAdmin): ?>
+                                    <button type="button" class="btn btn-sm" onclick="openCreateModal()"><?= icon('plus', '', 13) ?> Tambah Produk Pertama</button>
+                                <?php endif; ?>
                             </div>
                         </td>
                     </tr>
@@ -934,35 +1206,37 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                                     >
                                         <?= icon('view', '', 12) ?> Varian
                                     </a>
-                                    <button 
-                                        type="button" 
-                                        class="btn btn-secondary btn-sm"
-                                        onclick="openEditModal(
-                                            <?= (int) $row['id_barang'] ?>,
-                                            <?= htmlspecialchars(json_encode($row['kode_barang']), ENT_QUOTES, 'UTF-8') ?>,
-                                            <?= htmlspecialchars(json_encode($row['nama_barang']), ENT_QUOTES, 'UTF-8') ?>,
-                                            <?= (int) $row['id_kategori'] ?>,
-                                            <?= htmlspecialchars(json_encode($row['deskripsi'] ?? ''), ENT_QUOTES, 'UTF-8') ?>,
-                                            <?= (int) $row['total_varian'] ?>,
-                                            <?= (int) ($row['single_varian_id'] ?? 0) ?>,
-                                            <?= (float) ($row['min_harga'] ?? 0) ?>,
-                                            <?= (int) ($row['total_stok'] ?? 0) ?>
-                                        )"
-                                        title="Edit Data Produk"
-                                    >
-                                        <?= icon('edit', '', 12) ?> Edit
-                                    </button>
-                                    <button 
-                                        type="button" 
-                                        class="btn btn-danger btn-sm"
-                                        onclick="confirmDelete(
-                                            <?= (int) $row['id_barang'] ?>,
-                                            <?= htmlspecialchars(json_encode($row['nama_barang'] . ' (' . $row['kode_barang'] . ')'), ENT_QUOTES, 'UTF-8') ?>
-                                        )"
-                                        title="Hapus Produk"
-                                    >
-                                        <?= icon('delete', '', 12) ?>
-                                    </button>
+                                    <?php if ($isUserAdmin): ?>
+                                        <button 
+                                            type="button" 
+                                            class="btn btn-secondary btn-sm"
+                                            onclick="openEditModal(
+                                                <?= (int) $row['id_barang'] ?>,
+                                                <?= htmlspecialchars(json_encode($row['kode_barang']), ENT_QUOTES, 'UTF-8') ?>,
+                                                <?= htmlspecialchars(json_encode($row['nama_barang']), ENT_QUOTES, 'UTF-8') ?>,
+                                                <?= (int) $row['id_kategori'] ?>,
+                                                <?= htmlspecialchars(json_encode($row['deskripsi'] ?? ''), ENT_QUOTES, 'UTF-8') ?>,
+                                                <?= (int) $row['total_varian'] ?>,
+                                                <?= (int) ($row['single_varian_id'] ?? 0) ?>,
+                                                <?= (float) ($row['min_harga'] ?? 0) ?>,
+                                                <?= (int) ($row['total_stok'] ?? 0) ?>
+                                            )"
+                                            title="Edit Data Produk"
+                                        >
+                                            <?= icon('edit', '', 12) ?> Edit
+                                        </button>
+                                        <button 
+                                            type="button" 
+                                            class="btn btn-danger btn-sm"
+                                            onclick="confirmDelete(
+                                                <?= (int) $row['id_barang'] ?>,
+                                                <?= htmlspecialchars(json_encode($row['nama_barang'] . ' (' . $row['kode_barang'] . ')'), ENT_QUOTES, 'UTF-8') ?>
+                                            )"
+                                            title="Hapus Produk"
+                                        >
+                                            <?= icon('delete', '', 12) ?>
+                                        </button>
+                                    <?php endif; ?>
                                 </div>
                             </td>
                         </tr>
@@ -976,6 +1250,7 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
 <!-- ======================================================================= -->
 <!-- MODAL TAMBAH BARANG                                                    -->
 <!-- ======================================================================= -->
+<?php if ($isUserAdmin): ?>
 <div class="modal-overlay" id="modalCreate">
     <div class="modal-dialog modal-dialog-large">
         <form action="barang.php?action=create" method="POST">
@@ -990,16 +1265,16 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                 </h4>
                 <div class="form-row">
                     <div class="form-group">
-                        <label for="create_kode" class="form-label">Kode Barang <span style="color:var(--danger)">*</span></label>
+                        <label for="create_kode" class="form-label">Kode Barang</label>
                         <input 
                             type="text" 
                             id="create_kode" 
                             name="kode_barang" 
                             class="form-control" 
-                            placeholder="Contoh: CSG-IP13" 
-                            required 
+                            placeholder="Otomatis bila kosong (misal: CSG-0001)" 
                             maxlength="30"
                         >
+                        <small style="font-size: 11.5px; color: var(--text-secondary);">Kosongkan agar sistem membangkitkan kode barang otomatis.</small>
                     </div>
                     <div class="form-group">
                         <label for="create_kategori" class="form-label">Kategori <span style="color:var(--danger)">*</span></label>
@@ -1170,6 +1445,7 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
         </form>
     </div>
 </div>
+<?php endif; ?>
 
 <!-- ======================================================================= -->
 <!-- MODAL DETAIL BARANG & MANAJEMEN VARIAN                                 -->
@@ -1203,12 +1479,15 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                 <h4 style="font-size: 14px; font-weight: 700; color: var(--text-main);">
                     Daftar Varian &amp; Status Stok
                 </h4>
-                <button type="button" class="btn btn-sm" onclick="toggleAddVariantForm()">
-                    <?= icon('plus', '', 13) ?> Tambah Varian Baru
-                </button>
+                <?php if ($isUserAdmin): ?>
+                    <button type="button" class="btn btn-sm" onclick="toggleAddVariantForm()">
+                        <?= icon('plus', '', 13) ?> Tambah Varian Baru
+                    </button>
+                <?php endif; ?>
             </div>
 
             <!-- Form Tambah Varian Tersembunyi -->
+            <?php if ($isUserAdmin): ?>
             <div id="addVariantForm" style="display: none; background: #FAF8FE; border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 16px; margin-bottom: 16px;">
                 <form action="barang.php?action=create_variant" method="POST">
                     <?= csrfField() ?>
@@ -1218,13 +1497,12 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                     </h5>
                     <div class="form-row">
                         <div class="form-group">
-                            <label class="form-label">Kode Varian (SKU) <span style="color:var(--danger)">*</span></label>
+                            <label class="form-label">Kode Varian (SKU)</label>
                             <input 
                                 type="text" 
                                 name="kode_varian" 
                                 class="form-control" 
-                                placeholder="Contoh: <?= e($detailBarang['kode_barang']) ?>-PRO" 
-                                required 
+                                placeholder="Otomatis bila kosong (misal: <?= e($detailBarang['kode_barang']) ?>-01)" 
                                 maxlength="30"
                             >
                         </div>
@@ -1282,6 +1560,7 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                     </div>
                 </form>
             </div>
+            <?php endif; ?>
 
             <div class="table-responsive">
                 <table class="data-table">
@@ -1291,18 +1570,22 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                             <th>Kode Varian</th>
                             <th>Nama Varian</th>
                             <th>Harga Jual</th>
-                            <th>Harga Beli Terakhir</th>
+                            <?php if ($isUserAdmin): ?>
+                                <th>Harga Beli Terakhir</th>
+                            <?php endif; ?>
                             <th style="text-align: center;">Stok</th>
                             <th style="text-align: center;">Min. Stok</th>
                             <th style="text-align: center;">Status</th>
-                            <th style="text-align: center; width: 90px;">Aksi</th>
+                            <?php if ($isUserAdmin): ?>
+                                <th style="text-align: center; width: 130px;">Aksi</th>
+                            <?php endif; ?>
                         </tr>
                     </thead>
                     <tbody>
                         <?php if (empty($detailVarian)): ?>
                             <tr>
-                                <td colspan="9" style="text-align: center; color: var(--text-secondary); padding: 25px;">
-                                    Belum ada varian untuk produk ini. Klik tombol <strong>Tambah Varian Baru</strong> di atas.
+                                <td colspan="<?= $isUserAdmin ? 9 : 7 ?>" style="text-align: center; color: var(--text-secondary); padding: 25px;">
+                                    Belum ada varian untuk produk ini.
                                 </td>
                             </tr>
                         <?php else: ?>
@@ -1314,9 +1597,11 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                                     </td>
                                     <td><strong><?= e($var['nama_varian']) ?></strong></td>
                                     <td style="font-weight: 600;"><?= formatRupiah($var['harga_jual']) ?></td>
-                                    <td style="color: var(--text-secondary); font-size: 12.5px;">
-                                        <?= (float)$var['harga_beli_terakhir'] > 0 ? formatRupiah($var['harga_beli_terakhir']) : '<span style="color:#b3a9c9;">-</span>' ?>
-                                    </td>
+                                    <?php if ($isUserAdmin): ?>
+                                        <td style="color: var(--text-secondary); font-size: 12.5px;">
+                                            <?= (float)$var['harga_beli_terakhir'] > 0 ? formatRupiah($var['harga_beli_terakhir']) : '<span style="color:#b3a9c9;">-</span>' ?>
+                                        </td>
+                                    <?php endif; ?>
                                     <td style="text-align: center; font-weight: 700;">
                                         <?= (int) $var['stok'] ?>
                                     </td>
@@ -1332,23 +1617,38 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                                             <span class="badge-ok">Aman</span>
                                         <?php endif; ?>
                                     </td>
-                                    <td style="text-align: center;">
-                                        <button 
-                                            type="button" 
-                                            class="btn btn-secondary btn-sm"
-                                            onclick="openEditVariantModal(
-                                                <?= (int)$var['id_varian'] ?>,
-                                                <?= htmlspecialchars(json_encode($var['kode_varian']), ENT_QUOTES, 'UTF-8') ?>,
-                                                <?= htmlspecialchars(json_encode($var['nama_varian']), ENT_QUOTES, 'UTF-8') ?>,
-                                                <?= (float)$var['harga_jual'] ?>,
-                                                <?= (int)$var['stok_minimum'] ?>,
-                                                <?= (int)$var['stok'] ?>
-                                            )"
-                                            title="Ubah Harga, Nama & Stok Varian"
-                                        >
-                                            <?= icon('edit', '', 12) ?> Edit
-                                        </button>
-                                    </td>
+                                    <?php if ($isUserAdmin): ?>
+                                        <td style="text-align: center;">
+                                            <div class="action-btns" style="justify-content: center;">
+                                                <button 
+                                                    type="button" 
+                                                    class="btn btn-secondary btn-sm"
+                                                    onclick="openEditVariantModal(
+                                                        <?= (int)$var['id_varian'] ?>,
+                                                        <?= htmlspecialchars(json_encode($var['kode_varian']), ENT_QUOTES, 'UTF-8') ?>,
+                                                        <?= htmlspecialchars(json_encode($var['nama_varian']), ENT_QUOTES, 'UTF-8') ?>,
+                                                        <?= (float)$var['harga_jual'] ?>,
+                                                        <?= (int)$var['stok_minimum'] ?>,
+                                                        <?= (int)$var['stok'] ?>
+                                                    )"
+                                                    title="Ubah Harga, Nama & Stok Varian"
+                                                >
+                                                    <?= icon('edit', '', 12) ?> Edit
+                                                </button>
+                                                <button 
+                                                    type="button" 
+                                                    class="btn btn-danger btn-sm"
+                                                    onclick="confirmDeleteVariant(
+                                                        <?= (int)$var['id_varian'] ?>,
+                                                        <?= htmlspecialchars(json_encode($var['nama_varian'] . ' (' . $var['kode_varian'] . ')'), ENT_QUOTES, 'UTF-8') ?>
+                                                    )"
+                                                    title="Hapus Varian Ini"
+                                                >
+                                                    <?= icon('delete', '', 12) ?>
+                                                </button>
+                                            </div>
+                                        </td>
+                                    <?php endif; ?>
                                 </tr>
                             <?php endforeach; ?>
                         <?php endif; ?>
@@ -1363,8 +1663,9 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
 </div>
 
 <!-- ======================================================================= -->
-<!-- MODAL EDIT VARIAN                                                      -->
+<!-- MODAL EDIT & HAPUS VARIAN                                              -->
 <!-- ======================================================================= -->
+<?php if ($isUserAdmin): ?>
 <div class="modal-overlay" id="modalEditVariant">
     <div class="modal-dialog">
         <form action="barang.php?action=update_variant" method="POST">
@@ -1408,11 +1709,42 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
         </form>
     </div>
 </div>
+
+<div class="modal-overlay" id="modalDeleteVariant">
+    <div class="modal-dialog">
+        <form action="barang.php?action=delete_variant" method="POST">
+            <?= csrfField() ?>
+            <input type="hidden" name="id_barang" value="<?= (int) $detailBarang['id_barang'] ?>">
+            <input type="hidden" id="delete_var_id" name="id_varian" value="">
+            <div class="modal-header">
+                <h3 class="modal-title"><?= icon('delete', '', 15) ?> Hapus Varian Barang</h3>
+                <button type="button" class="modal-close" onclick="closeModal('modalDeleteVariant')">&times;</button>
+            </div>
+            <div class="modal-body">
+                <p style="font-size: 14.5px; margin-bottom: 12px;">
+                    Apakah Anda yakin ingin menghapus varian <strong id="delete_var_nama"></strong>?
+                </p>
+                <div class="alert alert-warning" style="margin-bottom: 0;">
+                    <?= icon('alert', '', 18) ?>
+                    <div>
+                        Varian hanya dapat dihapus jika belum pernah tercatat dalam transaksi pembelian atau penjualan.
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" onclick="closeModal('modalDeleteVariant')">Batal</button>
+                <button type="submit" class="btn btn-danger">Hapus Varian</button>
+            </div>
+        </form>
+    </div>
+</div>
+<?php endif; ?>
 <?php endif; ?>
 
 <!-- ======================================================================= -->
 <!-- MODAL KONFIRMASI HAPUS BARANG                                          -->
 <!-- ======================================================================= -->
+<?php if ($isUserAdmin): ?>
 <div class="modal-overlay" id="modalDelete">
     <div class="modal-dialog">
         <form action="barang.php?action=delete" method="POST">
@@ -1440,6 +1772,7 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
         </form>
     </div>
 </div>
+<?php endif; ?>
 
 <script>
 let createVariantIndexCounter = 0;
@@ -1646,6 +1979,12 @@ function confirmDelete(id, nama) {
     document.getElementById('modalDelete').classList.add('active');
 }
 
+function confirmDeleteVariant(idVarian, nama) {
+    document.getElementById('delete_var_id').value = idVarian;
+    document.getElementById('delete_var_nama').textContent = nama;
+    document.getElementById('modalDeleteVariant').classList.add('active');
+}
+
 function toggleAddVariantForm() {
     const f = document.getElementById('addVariantForm');
     if (f.style.display === 'none' || f.style.display === '') {
@@ -1661,9 +2000,9 @@ function closeModal(id) {
 }
 
 window.addEventListener('click', function(e) {
-    ['modalCreate', 'modalEdit', 'modalDelete', 'modalEditVariant'].forEach(function(modalId) {
+    ['modalCreate', 'modalEdit', 'modalDelete', 'modalEditVariant', 'modalDeleteVariant'].forEach(function(modalId) {
         const el = document.getElementById(modalId);
-        if (e.target === el) {
+        if (el && e.target === el) {
             closeModal(modalId);
         }
     });
