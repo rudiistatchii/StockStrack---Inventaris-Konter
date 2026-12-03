@@ -141,12 +141,12 @@ if ($action === 'print') {
     if (!empty($nota['keterangan'])) {
         $rawKet = $nota['keterangan'];
         // Format standar: [Metode: Tunai | Bayar: Rp 100.000 | Kembali: Rp 15.000] Catatan...
-        if (preg_match('/\[Metode:\s*([^\|\]]+)(?:\|\s*Bayar:\s*Rp\s*([\d\.,]+))?(?:\|\s*Kembali:\s*Rp\s*([\d\.,]+))?\]\s*(.*)/i', $rawKet, $m)) {
+        if (preg_match('/\[Metode:\s*([^\|\]]+?)\s*(?:\|\s*Bayar:\s*Rp\s*([\d\.,]+)\s*)?(?:\|\s*Kembali:\s*Rp\s*([\d\.,]+)\s*)?\]\s*(.*)/i', $rawKet, $m)) {
             $metodeBayar = trim($m[1] ?? 'Tunai');
-            if (!empty($m[2])) {
+            if (isset($m[2]) && $m[2] !== '') {
                 $nominalBayar = (float) str_replace(['.', ','], ['', '.'], $m[2]);
             }
-            if (!empty($m[3])) {
+            if (isset($m[3]) && $m[3] !== '') {
                 $nominalKembali = (float) str_replace(['.', ','], ['', '.'], $m[3]);
             }
             $catatanTambahan = trim($m[4] ?? '');

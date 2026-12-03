@@ -39,7 +39,7 @@ Aplikasi web manajemen inventaris, kulakan barang, kasir *Point of Sale* (POS), 
 ## Teknologi & Struktur Folder
 
 * **Backend:** PHP 8.x Native + PDO (Prepared Statements & ACID Transaction)
-* **Database:** MySQL / MariaDB (9+1 tabel relasional + 2 database view `vw_stok_barang` & `vw_ringkasan_penjualan`)
+* **Database:** MySQL / MariaDB (11 tabel relasional + 3 Views `vw_stok_barang`, `vw_ringkasan_penjualan`, `vw_ringkasan_pembelian` + 2 Stored Functions + 2 Stored Procedures + 2 Triggers)
 * **Frontend:** HTML5, CSS3, Vanilla JavaScript
 * **Lingkungan:** Laragon / Apache
 

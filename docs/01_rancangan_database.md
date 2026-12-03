@@ -88,17 +88,18 @@
 
 ### Gambaran Umum
 
-Database `stoktrack_db` terdiri dari **9 tabel** dalam tiga kelompok:
+Database `stoktrack_db` (v2.2) terdiri dari **11 tabel** dalam empat kelompok:
 
 - **Master Data:** `pengguna`, `kategori`, `supplier`, `barang`, `varian_barang`
 - **Transaksi Pembelian:** `pembelian`, `detail_pembelian`
 - **Transaksi Penjualan:** `penjualan`, `detail_penjualan`
+- **Audit Trail & Kartu Stok:** `log_stok`, `log_harga`
 
 ---
 
 ### Tabel 1: `pengguna`
 
-**Tujuan:** Menyimpan akun login admin. Saat ini hanya satu pengguna (Firman), namun dirancang bisa diperluas.
+**Tujuan:** Menyimpan akun login multi-peran (`superadmin` pemilik toko, `admin` manajer, dan `kasir` staf konter).
 
 | Nama Kolom | Tipe Data | Constraint | Alasan |
 |------------|-----------|------------|--------|
@@ -106,7 +107,9 @@ Database `stoktrack_db` terdiri dari **9 tabel** dalam tiga kelompok:
 | `username` | `VARCHAR(50)` | `NOT NULL, UNIQUE` | Nama login, tidak boleh duplikat |
 | `password_hash` | `VARCHAR(255)` | `NOT NULL` | Hash bcrypt; tidak pernah simpan plaintext |
 | `nama_lengkap` | `VARCHAR(100)` | `NOT NULL` | Nama asli untuk tampilan UI |
+| `role` | `ENUM('superadmin', 'admin', 'kasir')` | `NOT NULL, DEFAULT 'kasir'` | Pembatasan hak akses RBAC berjenjang |
 | `created_at` | `TIMESTAMP` | `DEFAULT CURRENT_TIMESTAMP` | Waktu akun dibuat |
+| `terakhir_login` | `DATETIME` | `NULL DEFAULT NULL` | Pencatatan waktu login terakhir |
 
 - **PK:** `id_pengguna`
 - **FK:** Tidak ada
@@ -288,13 +291,42 @@ Database `stoktrack_db` terdiri dari **9 tabel** dalam tiga kelompok:
 
 ---
 
-### Mengapa Tidak Ada Tabel `mutasi_stok`?
+### Tabel 10: `log_stok` (Audit Trail Kartu Stok)
 
-Histori perubahan stok sudah dapat ditelusuri dari:
-- Penambahan stok → `detail_pembelian` (JOIN ke `pembelian` untuk tanggal dan supplier)
-- Pengurangan stok → `detail_penjualan` (JOIN ke `penjualan` untuk tanggal)
+**Tujuan:** Menyimpan jejak audit lengkap setiap pergerakan stok (`stok_awal`, `penyesuaian`, `pembelian`, `batal_pembelian`, `penjualan`, `batal_penjualan`) agar pemilik toko dapat melacak selisih stok opname secara transparan. Perubahan stok tetap dikelola atomik oleh PHP PDO Transaction (bukan oleh trigger pengubah stok) sehingga kode nota & user aktif ikut tercatat.
 
-Menambahkan tabel `mutasi_stok` hanya akan menciptakan duplikasi data (redundansi) yang melanggar prinsip normalisasi. Perubahan stok dikelola atomik oleh PHP, bukan trigger.
+| Nama Kolom | Tipe Data | Constraint | Alasan |
+|------------|-----------|------------|--------|
+| `id_log` | `INT` | `PK, AUTO_INCREMENT` | ID unik entri log |
+| `id_varian` | `INT` | `NULL, FK → varian_barang` | Referensi varian (`ON DELETE SET NULL` agar riwayat tetap tersimpan) |
+| `id_pengguna` | `INT` | `NULL, FK → pengguna` | Petugas yang memicu mutasi |
+| `kode_varian` | `VARCHAR(30)` | `NOT NULL` | Snapshot SKU varian |
+| `nama_produk` | `VARCHAR(255)` | `NOT NULL` | Snapshot nama barang + varian |
+| `jenis_mutasi` | `ENUM(...)` | `NOT NULL` | Kategori mutasi (`stok_awal`, `penyesuaian`, `pembelian`, `batal_pembelian`, `penjualan`, `batal_penjualan`) |
+| `stok_sebelum` | `INT` | `NOT NULL` | Saldo stok sebelum aksi |
+| `perubahan` | `INT` | `NOT NULL` | Selisih unit (`+` masuk / `-` keluar) |
+| `stok_sesudah` | `INT` | `NOT NULL` | Saldo stok setelah aksi |
+| `referensi` | `VARCHAR(60)` | `NULL` | Nomor nota (`BL-...` / `PJ-...`) atau `OPNAME-...` |
+| `keterangan` | `TEXT` | `NULL` | Catatan detail mutasi |
+| `created_at` | `TIMESTAMP` | `DEFAULT CURRENT_TIMESTAMP` | Waktu pencatatan audit |
+
+---
+
+### Tabel 11: `log_harga` (Audit Trail Perubahan Harga via Trigger)
+
+**Tujuan:** Mencatat secara otomatis di tingkat DBMS setiap perubahan `harga_beli_terakhir` atau `harga_jual` pada `varian_barang` melalui Trigger `trg_after_update_harga_varian`.
+
+| Nama Kolom | Tipe Data | Constraint | Alasan |
+|------------|-----------|------------|--------|
+| `id_log_harga` | `INT` | `PK, AUTO_INCREMENT` | ID unik log harga |
+| `id_varian` | `INT` | `NULL, FK → varian_barang` | Varian terkait (`ON DELETE SET NULL`) |
+| `kode_varian` | `VARCHAR(30)` | `NOT NULL` | Snapshot SKU varian |
+| `harga_beli_lama` | `DECIMAL(12,2)` | `NOT NULL, DEFAULT 0.00` | Harga kulakan sebelum update |
+| `harga_beli_baru` | `DECIMAL(12,2)` | `NOT NULL, DEFAULT 0.00` | Harga kulakan sesudah update |
+| `harga_jual_lama` | `DECIMAL(12,2)` | `NOT NULL, DEFAULT 0.00` | Harga jual sebelum update |
+| `harga_jual_baru` | `DECIMAL(12,2)` | `NOT NULL, DEFAULT 0.00` | Harga jual sesudah update |
+| `sumber_perubahan` | `VARCHAR(80)` | `NOT NULL` | Penanda pemicu perubahan |
+| `changed_at` | `TIMESTAMP` | `DEFAULT CURRENT_TIMESTAMP` | Waktu perubahan harga |
 
 ---
 
@@ -304,15 +336,17 @@ Menambahkan tabel `mutasi_stok` hanya akan menciptakan duplikasi data (redundans
 erDiagram
     pengguna {
         int id_pengguna PK
-        varchar username
+        varchar username UK
         varchar password_hash
         varchar nama_lengkap
+        enum role
         timestamp created_at
+        datetime terakhir_login
     }
 
     kategori {
         int id_kategori PK
-        varchar nama_kategori
+        varchar nama_kategori UK
         text deskripsi
         timestamp created_at
     }
@@ -328,7 +362,7 @@ erDiagram
 
     barang {
         int id_barang PK
-        varchar kode_barang
+        varchar kode_barang UK
         varchar nama_barang
         int id_kategori FK
         text deskripsi
@@ -339,18 +373,19 @@ erDiagram
     varian_barang {
         int id_varian PK
         int id_barang FK
-        varchar kode_varian
+        varchar kode_varian UK
         varchar nama_varian
         decimal harga_beli_terakhir
         decimal harga_jual
         int stok
         int stok_minimum
+        timestamp created_at
         timestamp updated_at
     }
 
     pembelian {
         int id_pembelian PK
-        varchar kode_pembelian
+        varchar kode_pembelian UK
         int id_supplier FK
         int id_pengguna FK
         date tanggal_pembelian
@@ -370,7 +405,7 @@ erDiagram
 
     penjualan {
         int id_penjualan PK
-        varchar kode_penjualan
+        varchar kode_penjualan UK
         int id_pengguna FK
         date tanggal_penjualan
         decimal total_harga
@@ -387,396 +422,115 @@ erDiagram
         decimal subtotal
     }
 
-    kategori    ||--o{ barang           : "mengkategorikan"
-    barang      ||--o{ varian_barang    : "memiliki"
-    supplier    |o--o{ pembelian        : "memasok"
-    pengguna    ||--o{ pembelian        : "mencatat"
-    pengguna    ||--o{ penjualan        : "mencatat"
-    pembelian   ||--o{ detail_pembelian : "berisi"
-    penjualan   ||--o{ detail_penjualan : "berisi"
-    varian_barang ||--o{ detail_pembelian : "dibeli dalam"
-    varian_barang ||--o{ detail_penjualan : "dijual dalam"
+    log_stok {
+        int id_log PK
+        int id_varian FK
+        int id_pengguna FK
+        varchar kode_varian
+        varchar nama_produk
+        enum jenis_mutasi
+        int stok_sebelum
+        int perubahan
+        int stok_sesudah
+        varchar referensi
+        text keterangan
+        timestamp created_at
+    }
+
+    log_harga {
+        int id_log_harga PK
+        int id_varian FK
+        varchar kode_varian
+        decimal harga_beli_lama
+        decimal harga_beli_baru
+        decimal harga_jual_lama
+        decimal harga_jual_baru
+        varchar sumber_perubahan
+        timestamp changed_at
+    }
+
+    kategori      ||--o{ barang           : "mengkategorikan (1:N)"
+    barang        ||--o{ varian_barang    : "memiliki (1:N)"
+    supplier      ||--o{ pembelian        : "memasok (1:N)"
+    pengguna      ||--o{ pembelian        : "mencatat (1:N)"
+    pengguna      ||--o{ penjualan        : "mencatat (1:N)"
+    pembelian     ||--|{ detail_pembelian : "berisi (1:N wajib)"
+    penjualan     ||--|{ detail_penjualan : "berisi (1:N wajib)"
+    varian_barang ||--o{ detail_pembelian : "dibeli dalam (M:N terurai)"
+    varian_barang ||--o{ detail_penjualan : "dijual dalam (M:N terurai)"
+    varian_barang ||--o{ log_stok         : "diaudit pada"
+    pengguna      ||--o{ log_stok         : "memicu mutasi"
+    varian_barang ||--o{ log_harga        : "diaudit harganya"
 ```
+
+### Penguraian Relasi M:N & Batasan Partisipasi
+- **Relasi M:N `pembelian` ↔ `varian_barang`** diurai menjadi entitas asosiatif `detail_pembelian` (`pembelian 1:N detail_pembelian`, `varian_barang 1:N detail_pembelian`). Partisipasi `pembelian` terhadap `detail_pembelian` adalah wajib (*total participation*, minimal 1 item per nota), sedangkan `supplier` wajib memiliki referensi pada `pembelian` (`id_supplier NOT NULL`).
+- **Relasi M:N `penjualan` ↔ `varian_barang`** diurai menjadi entitas asosiatif `detail_penjualan` (`penjualan 1:N detail_penjualan`, `varian_barang 1:N detail_penjualan`).
+- **Audit Trail (`log_stok`, `log_harga`)** menggunakan *optional participation* (`ON DELETE SET NULL`) terhadap `varian_barang` dan `pengguna` agar riwayat audit tetap utuh walaupun akun staf atau varian non-transaksi dihapus.
 
 ---
 
-## G. Analisis Normalisasi (1NF → 2NF → 3NF)
+## G. Analisis Normalisasi (UNF → 1NF → 2NF → 3NF)
 
-### 1NF — Tidak Ada Kolom Multi-Nilai
+Pengujian normalisasi dilakukan pada **dokumen transaksi utama Nota Pembelian/Penjualan Konter HP** (dari struk/faktur mentah konter hingga skema relasional bebas anomali).
 
-**Syarat:** Setiap kolom hanya menyimpan satu nilai; tidak ada kelompok berulang.
+### 1. UNF (Unnormalized Form)
+Pada pencatatan buku nota manual konter HP sebelum terkomputerisasi, satu baris faktur nota menggabungkan header transaksi, data kasir/supplier, dan daftar barang berulang (*repeating groups*) dalam satu tabel besar:
 
-❌ **Melanggar 1NF:**
-```
-barang_buruk: | id | nama | varian               |
-              |  1 | Casing | iPhone13,iPhone14  |  ← satu kolom, banyak nilai
-```
-
-✅ **Benar (StokTrack):**
-```
-barang:        { id=1, nama="Casing HP" }
-varian_barang: { id=1, id_barang=1, nama_varian="iPhone 13", stok=10 }
-               { id=2, id_barang=1, nama_varian="iPhone 14", stok=5  }
+```text
+Faktur_Mentah_UNF (
+  kode_nota, tanggal, metode_bayar, nama_kasir, username_kasir, role_kasir,
+  [kode_barang, nama_barang, nama_kategori, deskripsi_kategori,
+   kode_varian, nama_varian, jumlah, harga_jual_satuan, subtotal] -- grup berulang
+)
 ```
 
-### 2NF — Tidak Ada Ketergantungan Parsial
+**Masalah UNF:** Kolom barang/varian berisi daftar nilai berulang (*multi-valued / repeating groups*), sulit di-query dengan SQL, dan memicu anomali data besar.
 
-**Syarat:** Semua kolom non-key bergantung penuh pada seluruh PK.
+### 2. 1NF (First Normal Form — Atomik & Tanpa Grup Berulang)
+**Syarat:** Setiap atribut bernilai atomik (tunggal), tidak ada kolom multi-nilai atau *repeating group*, dan setiap baris teridentifikasi kunci utama komposit `(kode_nota, kode_varian)`.
 
-❌ **Melanggar 2NF:**
-```
-detail_penjualan_buruk: PK = (id_penjualan, id_varian)
-Kolom nama_barang hanya bergantung pada id_varian, bukan pada gabungan PK → parsial!
-```
+- **Hasil Dekomposisi 1NF:** Memecah kelompok berulang sehingga setiap baris nota hanya memuat **1 item varian**, dan memecah atribut gabungan (`varian: iPhone 13, iPhone 14` → 1 baris per varian).
+- **Anomali yang Masih Terjadi di 1NF:**
+  - *Insertion Anomaly:* Tidak dapat menambah varian produk baru atau kategori baru sebelum ada nota transaksi yang mencatatnya.
+  - *Update Anomaly:* Jika `nama_barang` atau `nama_kategori` berubah, harus mengubah seluruh baris nota lampau satu per satu.
+  - *Deletion Anomaly:* Jika satu-satunya nota yang menjual produk tertentu dihapus, informasi master produk & kategori ikut hilang.
 
-✅ **Benar (StokTrack):**
-```
-detail_penjualan: { id_penjualan, id_varian, jumlah, harga_jual_satuan }
--- nama_barang diambil via JOIN saat dibutuhkan, tidak disimpan ulang
-```
+### 3. 2NF (Second Normal Form — Bebas Ketergantungan Parsial)
+**Syarat:** Sudah memenuhi 1NF dan **semua atribut non-key bergantung fungsional penuh pada seluruh Primary Key**, bukan hanya sebagian PK komposit `(id_penjualan, id_varian)`.
 
-### 3NF — Tidak Ada Ketergantungan Transitif
+- **Masalah pada 1NF:** Atribut `tanggal_penjualan`, `id_pengguna`, `nama_kasir` hanya bergantung pada `id_penjualan` (parsial); sedangkan `kode_varian`, `nama_varian`, `nama_barang`, `nama_kategori` hanya bergantung pada `id_varian` (parsial).
+- **Solusi 2NF:** Memisahkan header transaksi (`penjualan` / `pembelian`), master produk & varian (`barang`, `varian_barang`), dan tabel asosiatif detail (`detail_penjualan`, `detail_pembelian`) yang hanya menyimpan atribut yang bergantung penuh pada `(id_penjualan, id_varian)` yaitu `jumlah` dan `harga_jual_satuan`.
+- **Hasil:** Anomali penyisipan, pembaruan header nota, dan penghapusan detail item kini teratasi.
 
-**Syarat:** Tidak ada kolom non-key yang bergantung pada kolom non-key lain.
+### 4. 3NF (Third Normal Form — Bebas Ketergantungan Transitif)
+**Syarat:** Sudah memenuhi 2NF dan **tidak ada atribut non-key yang bergantung secara transitif pada PK melalui atribut non-key lain**.
 
-❌ **Melanggar 3NF:**
-```
-barang_buruk: | id_barang | nama_barang | id_kategori | nama_kategori |
--- nama_kategori bergantung pada id_kategori, bukan id_barang → transitif!
-```
+- **Contoh Pelanggaran Transitif (jika digabung):**
+  1. `barang (id_barang → id_kategori → nama_kategori)` — `nama_kategori` bergantung transitif melalui `id_kategori`.
+  2. `penjualan (id_penjualan → id_pengguna → nama_lengkap, role)` — data petugas bergantung transitif melalui `id_pengguna`.
+  3. `pembelian (id_pembelian → id_supplier → nama_supplier, no_telepon, alamat)` — data grosir bergantung transitif melalui `id_supplier`.
+  4. `varian_barang (id_varian → id_barang → nama_barang, id_kategori)` — identitas induk barang bergantung transitif melalui `id_barang`.
+- **Solusi 3NF StokTrack:** Memisahkan entitas referensi ke tabel mandiri `kategori`, `supplier`, `pengguna`, `barang`, dan `varian_barang` sehingga seluruh atribut non-key hanya bergantung langsung pada PK tabelnya masing-masing:
+  - *Bebas Insertion Anomaly:* Kategori, supplier, pengguna, dan produk dapat ditambah kapan saja tanpa menunggu transaksi.
+  - *Bebas Update Anomaly:* Mengubah nama kategori/supplier/barang cukup dilakukan pada **1 baris** di tabel masternya.
+  - *Bebas Deletion Anomaly:* Menghapus nota transaksi (pembatalan) tidak menghapus master barang, kategori, maupun data supplier.
 
-✅ **Benar (StokTrack):**
-```
-barang:   { id_barang, nama_barang, id_kategori }
-kategori: { id_kategori, nama_kategori }
--- nama_kategori diambil via JOIN
-```
-
-### Controlled Denormalization (Sengaja, Bukan Pelanggaran)
-
-Kolom `harga_jual_satuan` dan `harga_beli_satuan` di tabel detail adalah **snapshot harga saat transaksi terjadi**. Ini terlihat seperti redundansi, namun merupakan keputusan desain yang disengaja dan benar karena:
-
-> Jika harga master di `varian_barang.harga_jual` diubah bulan depan, laporan penjualan bulan lalu **harus tetap menampilkan harga lama**. Tanpa snapshot, laporan historis akan salah secara permanen.
-
-Ini adalah praktik standar di semua sistem POS (Point of Sale) dan akuntansi.
+### Controlled Denormalization (Snapshot Harga & Kolom Audit)
+Kolom `harga_jual_satuan` (`detail_penjualan`), `harga_beli_satuan` (`detail_pembelian`), serta `kode_varian`/`nama_produk` (`log_stok`) adalah **snapshot historis yang disengaja**:
+> Jika harga master pada `varian_barang` berubah di bulan berikutnya, laporan transaksi historis **tetap akurat menggunakan harga saat transaksi terjadi**. Ini merupakan praktik standar akuntansi & POS.
 
 ---
 
-## H. SQL DDL Lengkap (Revisi v2.0)
+## H. Ringkasan Implementasi Skrip SQL Lengkap (v2.2)
 
-```sql
--- ============================================================
--- StokTrack Database DDL — Versi 2.1
--- Sistem Manajemen Inventaris Konter HP & Aksesoris
--- Kompatibel: MySQL 5.7+ / MariaDB 10.3+ (Laragon)
--- TIDAK menggunakan trigger untuk perubahan stok.
--- Stok dikelola sepenuhnya oleh PHP PDO Transaction.
--- kode_barang & kode_varian di-generate otomatis oleh PHP.
--- ============================================================
-
-CREATE DATABASE IF NOT EXISTS stoktrack_db
-    CHARACTER SET utf8mb4
-    COLLATE utf8mb4_unicode_ci;
-
-USE stoktrack_db;
-
--- ============================================================
--- 1. TABEL PENGGUNA
--- ============================================================
-CREATE TABLE IF NOT EXISTS pengguna (
-    id_pengguna   INT          NOT NULL AUTO_INCREMENT,
-    username      VARCHAR(50)  NOT NULL,
-    password_hash VARCHAR(255) NOT NULL,
-    nama_lengkap  VARCHAR(100) NOT NULL,
-    created_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-    PRIMARY KEY (id_pengguna),
-    UNIQUE KEY uq_username (username)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  COMMENT='Akun pengguna sistem (admin/pemilik konter)';
-
--- ============================================================
--- 2. TABEL KATEGORI
--- ============================================================
-CREATE TABLE IF NOT EXISTS kategori (
-    id_kategori   INT          NOT NULL AUTO_INCREMENT,
-    nama_kategori VARCHAR(100) NOT NULL,
-    deskripsi     TEXT         NULL,
-    created_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-    PRIMARY KEY (id_kategori),
-    UNIQUE KEY uq_nama_kategori (nama_kategori)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  COMMENT='Kategori barang dagangan';
-
--- ============================================================
--- 3. TABEL SUPPLIER
--- ============================================================
-CREATE TABLE IF NOT EXISTS supplier (
-    id_supplier   INT          NOT NULL AUTO_INCREMENT,
-    nama_supplier VARCHAR(150) NOT NULL,
-    nama_kontak   VARCHAR(100) NULL,
-    no_telepon    VARCHAR(20)  NULL,
-    alamat        TEXT         NULL,
-    created_at    TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-    PRIMARY KEY (id_supplier)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  COMMENT='Data toko grosir / supplier';
-
--- ============================================================
--- 4. TABEL BARANG (Master Produk)
--- ============================================================
-CREATE TABLE IF NOT EXISTS barang (
-    id_barang   INT          NOT NULL AUTO_INCREMENT,
-    kode_barang VARCHAR(30)  NOT NULL,
-    nama_barang VARCHAR(150) NOT NULL,
-    id_kategori INT          NOT NULL,
-    deskripsi   TEXT         NULL,
-    created_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
-                             ON UPDATE CURRENT_TIMESTAMP,
-
-    PRIMARY KEY (id_barang),
-    UNIQUE KEY uq_kode_barang (kode_barang),
-    INDEX idx_barang_kategori (id_kategori),
-
-    CONSTRAINT fk_barang_kategori
-        FOREIGN KEY (id_kategori) REFERENCES kategori (id_kategori)
-        ON UPDATE CASCADE ON DELETE RESTRICT
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  COMMENT='Master produk generik tanpa stok';
-
--- ============================================================
--- 5. TABEL VARIAN BARANG — ditambah kode_varian (UNIQUE)
--- ============================================================
-CREATE TABLE IF NOT EXISTS varian_barang (
-    id_varian           INT            NOT NULL AUTO_INCREMENT,
-    id_barang           INT            NOT NULL,
-    kode_varian         VARCHAR(30)    NOT NULL,
-    nama_varian         VARCHAR(100)   NOT NULL,
-    harga_beli_terakhir DECIMAL(12,2)  NOT NULL DEFAULT 0.00,
-    harga_jual          DECIMAL(12,2)  NOT NULL,
-    stok                INT            NOT NULL DEFAULT 0,
-    stok_minimum        INT            NOT NULL DEFAULT 5,
-    created_at          TIMESTAMP      NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at          TIMESTAMP      NOT NULL DEFAULT CURRENT_TIMESTAMP
-                                       ON UPDATE CURRENT_TIMESTAMP,
-
-    PRIMARY KEY (id_varian),
-    UNIQUE KEY uq_kode_varian (kode_varian),
-    UNIQUE KEY uq_barang_varian (id_barang, nama_varian),
-    INDEX idx_varian_barang (id_barang),
-
-    CONSTRAINT fk_varian_barang
-        FOREIGN KEY (id_barang) REFERENCES barang (id_barang)
-        ON UPDATE CASCADE ON DELETE RESTRICT,
-
-    CONSTRAINT chk_stok_tidak_negatif
-        CHECK (stok >= 0),
-    CONSTRAINT chk_harga_jual_positif
-        CHECK (harga_jual > 0),
-    CONSTRAINT chk_stok_minimum_valid
-        CHECK (stok_minimum >= 0),
-    CONSTRAINT chk_harga_beli_valid
-        CHECK (harga_beli_terakhir >= 0)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  COMMENT='Varian spesifik barang dengan stok dan harga; stok dikelola PHP';
-
--- ============================================================
--- 6. TABEL PEMBELIAN — ditambah id_pengguna (FK)
--- ============================================================
-CREATE TABLE IF NOT EXISTS pembelian (
-    id_pembelian      INT           NOT NULL AUTO_INCREMENT,
-    kode_pembelian    VARCHAR(30)   NOT NULL,
-    id_supplier       INT           NOT NULL,
-    id_pengguna       INT           NOT NULL,
-    tanggal_pembelian DATE          NOT NULL,
-    total_harga       DECIMAL(14,2) NOT NULL DEFAULT 0.00,
-    keterangan        TEXT          NULL,
-    created_at        TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-    PRIMARY KEY (id_pembelian),
-    UNIQUE KEY uq_kode_pembelian (kode_pembelian),
-    INDEX idx_pembelian_supplier  (id_supplier),
-    INDEX idx_pembelian_pengguna  (id_pengguna),
-    INDEX idx_pembelian_tanggal   (tanggal_pembelian),
-
-    CONSTRAINT fk_pembelian_supplier
-        FOREIGN KEY (id_supplier) REFERENCES supplier (id_supplier)
-        ON UPDATE CASCADE ON DELETE RESTRICT,
-
-    CONSTRAINT fk_pembelian_pengguna
-        FOREIGN KEY (id_pengguna) REFERENCES pengguna (id_pengguna)
-        ON UPDATE CASCADE ON DELETE RESTRICT
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  COMMENT='Header nota transaksi pembelian dari supplier (barang masuk)';
-
--- ============================================================
--- 7. TABEL DETAIL PEMBELIAN
--- ============================================================
-CREATE TABLE IF NOT EXISTS detail_pembelian (
-    id_detail_pembelian INT           NOT NULL AUTO_INCREMENT,
-    id_pembelian        INT           NOT NULL,
-    id_varian           INT           NOT NULL,
-    jumlah              INT           NOT NULL,
-    harga_beli_satuan   DECIMAL(12,2) NOT NULL,
-    subtotal            DECIMAL(14,2) GENERATED ALWAYS AS
-                        (jumlah * harga_beli_satuan) STORED,
-
-    PRIMARY KEY (id_detail_pembelian),
-    INDEX idx_detail_beli_pembelian (id_pembelian),
-    INDEX idx_detail_beli_varian    (id_varian),
-
-    CONSTRAINT fk_detail_beli_pembelian
-        FOREIGN KEY (id_pembelian) REFERENCES pembelian (id_pembelian)
-        ON UPDATE CASCADE ON DELETE CASCADE,
-
-    CONSTRAINT fk_detail_beli_varian
-        FOREIGN KEY (id_varian) REFERENCES varian_barang (id_varian)
-        ON UPDATE CASCADE ON DELETE RESTRICT,
-
-    CONSTRAINT chk_jumlah_beli_positif
-        CHECK (jumlah > 0),
-    CONSTRAINT chk_harga_beli_satuan_valid
-        CHECK (harga_beli_satuan >= 0)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  COMMENT='Rincian item per nota pembelian; stok diupdate oleh PHP setelah INSERT';
-
--- ============================================================
--- 8. TABEL PENJUALAN — ditambah id_pengguna (FK)
--- ============================================================
-CREATE TABLE IF NOT EXISTS penjualan (
-    id_penjualan      INT           NOT NULL AUTO_INCREMENT,
-    kode_penjualan    VARCHAR(30)   NOT NULL,
-    id_pengguna       INT           NOT NULL,
-    tanggal_penjualan DATE          NOT NULL,
-    total_harga       DECIMAL(14,2) NOT NULL DEFAULT 0.00,
-    keterangan        TEXT          NULL,
-    created_at        TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-    PRIMARY KEY (id_penjualan),
-    UNIQUE KEY uq_kode_penjualan (kode_penjualan),
-    INDEX idx_penjualan_pengguna (id_pengguna),
-    INDEX idx_penjualan_tanggal  (tanggal_penjualan),
-
-    CONSTRAINT fk_penjualan_pengguna
-        FOREIGN KEY (id_pengguna) REFERENCES pengguna (id_pengguna)
-        ON UPDATE CASCADE ON DELETE RESTRICT
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  COMMENT='Header nota transaksi penjualan ke pelanggan (barang keluar)';
-
--- ============================================================
--- 9. TABEL DETAIL PENJUALAN
--- ============================================================
-CREATE TABLE IF NOT EXISTS detail_penjualan (
-    id_detail_penjualan INT           NOT NULL AUTO_INCREMENT,
-    id_penjualan        INT           NOT NULL,
-    id_varian           INT           NOT NULL,
-    jumlah              INT           NOT NULL,
-    harga_jual_satuan   DECIMAL(12,2) NOT NULL,
-    subtotal            DECIMAL(14,2) GENERATED ALWAYS AS
-                        (jumlah * harga_jual_satuan) STORED,
-
-    PRIMARY KEY (id_detail_penjualan),
-    INDEX idx_detail_jual_penjualan (id_penjualan),
-    INDEX idx_detail_jual_varian    (id_varian),
-
-    CONSTRAINT fk_detail_jual_penjualan
-        FOREIGN KEY (id_penjualan) REFERENCES penjualan (id_penjualan)
-        ON UPDATE CASCADE ON DELETE CASCADE,
-
-    CONSTRAINT fk_detail_jual_varian
-        FOREIGN KEY (id_varian) REFERENCES varian_barang (id_varian)
-        ON UPDATE CASCADE ON DELETE RESTRICT,
-
-    CONSTRAINT chk_jumlah_jual_positif
-        CHECK (jumlah > 0),
-    CONSTRAINT chk_harga_jual_satuan_positif
-        CHECK (harga_jual_satuan > 0)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  COMMENT='Rincian item per nota penjualan; stok diupdate oleh PHP setelah INSERT';
-
--- ============================================================
--- VIEW: Laporan Stok Lengkap
--- ============================================================
-CREATE OR REPLACE VIEW vw_stok_barang AS
-SELECT
-    v.id_varian,
-    v.kode_varian,
-    b.kode_barang,
-    b.nama_barang,
-    k.nama_kategori,
-    v.nama_varian,
-    v.stok                                        AS stok_saat_ini,
-    v.stok_minimum,
-    CASE
-        WHEN v.stok  = 0             THEN 'Habis'
-        WHEN v.stok <= v.stok_minimum THEN 'Hampir Habis'
-        ELSE                              'Aman'
-    END                                           AS status_stok,
-    v.harga_beli_terakhir,
-    v.harga_jual,
-    (v.harga_jual - v.harga_beli_terakhir)        AS estimasi_margin,
-    (v.stok * v.harga_beli_terakhir)              AS nilai_stok,
-    v.updated_at                                  AS terakhir_diperbarui
-FROM  varian_barang v
-JOIN  barang        b ON v.id_barang   = b.id_barang
-JOIN  kategori      k ON b.id_kategori = k.id_kategori
-ORDER BY k.nama_kategori, b.nama_barang, v.nama_varian;
-
--- ============================================================
--- VIEW: Ringkasan Penjualan (Dashboard)
--- ============================================================
-CREATE OR REPLACE VIEW vw_ringkasan_penjualan AS
-SELECT
-    p.id_penjualan,
-    p.kode_penjualan,
-    pg.nama_lengkap                       AS dicatat_oleh,
-    p.tanggal_penjualan,
-    COUNT(dp.id_detail_penjualan)         AS total_baris_item,
-    SUM(dp.jumlah)                        AS total_unit_terjual,
-    SUM(dp.subtotal)                      AS total_nilai_penjualan,
-    p.keterangan,
-    p.created_at
-FROM  penjualan        p
-JOIN  pengguna         pg ON p.id_pengguna   = pg.id_pengguna
-LEFT JOIN detail_penjualan dp ON p.id_penjualan = dp.id_penjualan
-GROUP BY
-    p.id_penjualan, p.kode_penjualan, pg.nama_lengkap,
-    p.tanggal_penjualan, p.keterangan, p.created_at
-ORDER BY p.tanggal_penjualan DESC;
-
--- ============================================================
--- DATA AWAL (Seed)
--- ============================================================
-INSERT INTO kategori (nama_kategori, deskripsi) VALUES
-    ('Casing',     'Pelindung bodi untuk berbagai model handphone'),
-    ('Charger',    'Adaptor pengisi daya berbagai watt dan konektor'),
-    ('Kabel Data', 'Kabel transfer data dan pengisian daya'),
-    ('Handphone',  'Unit handphone baru maupun bekas'),
-    ('Aksesoris',  'Aksesoris lain: holder, earphone, dll');
-
--- Supplier default "Lainnya" — digunakan jika sumber pembelian tidak spesifik
-INSERT INTO supplier (nama_supplier, nama_kontak, no_telepon, alamat) VALUES
-    ('Lainnya', NULL, NULL, 'Supplier umum / tidak tercatat');
-
--- Akun admin default — password: admin123
--- PENTING: Generate ulang hash ini dengan PHP sebelum dipakai!
--- Jalankan di terminal: php -r "echo password_hash('admin123', PASSWORD_BCRYPT);"
-INSERT INTO pengguna (username, password_hash, nama_lengkap) VALUES
-    ('firman', '$2y$10$GantiHashIniDenganOutputPhpPasswordHash', 'Firman');
-
--- ============================================================
--- FORMAT AUTO-GENERATE KODE (diimplementasikan di PHP)
--- ============================================================
--- kode_barang  : CSG-0001, CHR-0001, KBL-0001, HP-0001, AKS-0001
---                (prefix 3 huruf dari kategori + 4 digit urutan)
--- kode_varian  : CSG-0001-V01, CSG-0001-V02, dst.
---                (kode_barang + -V + nomor urut varian)
--- kode_pembelian : PBL-YYYYMMDD-XXX  (misal: PBL-20261021-001)
--- kode_penjualan : JL-YYYYMMDD-XXX   (misal: JL-20261021-001)
-```
+Skrip SQL final siap impor beserta seluruh objek lanjutan DBMS dan data sampel (15–20 baris per tabel) tersimpan di [database/stoktrack_v2.sql](../database/stoktrack_v2.sql), meliputi:
+- **11 Tabel Relasional:** `pengguna`, `kategori`, `supplier`, `barang`, `varian_barang`, `pembelian`, `detail_pembelian`, `penjualan`, `detail_penjualan`, `log_stok`, `log_harga`.
+- **3 Database Views:** `vw_stok_barang`, `vw_ringkasan_penjualan`, `vw_ringkasan_pembelian`.
+- **2 Stored Functions:** `fn_status_stok()`, `fn_hitung_margin_persen()`.
+- **2 Stored Procedures:** `sp_rekap_kategori_penjualan(p_tgl_mulai, p_tgl_selesai)` (menggunakan `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `HAVING`) dan `sp_barang_perlu_restok(p_batas_tambahan)`.
+- **2 Triggers:** `trg_before_detail_penjualan_cek_stok` (penjaga stok sisi DBMS) dan `trg_after_update_harga_varian` (audit perubahan harga ke `log_harga`).
+- **Format Auto-Kode PHP:** `kode_barang` (`CSG-0001`, `CHR-0001`), `kode_varian` (`CSG-0001-01`), `kode_pembelian` (`BL-YYYYMMDD-XXXX`), `kode_penjualan` (`PJ-YYYYMMDD-XXXX`).
 
 ---
 
@@ -784,9 +538,11 @@ INSERT INTO pengguna (username, password_hash, nama_lengkap) VALUES
 
 ### Prinsip Utama
 
-Semua operasi yang mengubah lebih dari satu tabel **wajib** dibungkus dalam PDO Transaction. Tidak ada trigger untuk perubahan stok — PHP yang bertanggung jawab penuh agar logika bisnis tetap transparan dan mudah di-debug.
+Semua operasi yang mengubah lebih dari satu tabel **wajib** dibungkus dalam PDO Transaction (`beginTransaction`, `commit`, `rollBack`) dengan penguncian baris `FOR UPDATE`. Trigger DBMS digunakan untuk validasi penjaga stok (`trg_before_detail_penjualan_cek_stok`) serta audit perubahan harga (`trg_after_update_harga_varian`), sementara mutasi stok fisik & kartu stok `log_stok` tetap dikelola atomik oleh PHP.
+
 
 ---
+
 
 ### 1. Menyimpan Transaksi Penjualan (dengan Pengamanan Stok)
 

@@ -55,3 +55,6 @@ ehthumbs_vista.db
 
 # File diagnostik lokal, tidak diunggah ke GitHub
 /public/test_db.php
+
+# Arsip paket ZIP luaran UAS lokal
+/dist/

@@ -122,6 +122,8 @@ $rekapMetodeBayar = [
     'Lainnya'       => ['count' => 0, 'total' => 0.0],
 ];
 $detailPenjualanPerProduk = [];
+$rekapKategoriSP = [];
+$sumberRekapKategori = 'Stored Procedure (sp_rekap_kategori_penjualan)';
 
 if ($activeTab === 'penjualan') {
     // Default: bulan ini
@@ -209,6 +211,48 @@ if ($activeTab === 'penjualan') {
 
     foreach ($detailPenjualanPerProduk as $dp) {
         $summaryPenjualan['estimasi_laba'] += (float) $dp['estimasi_laba'];
+    }
+
+    // Rekap Agregasi Kategori via Stored Procedure (COUNT, SUM, AVG, MIN, MAX + GROUP BY / HAVING)
+    $tglMulaiParam = ($filterTglMulai !== '') ? $filterTglMulai : null;
+    $tglSelesaiParam = ($filterTglSelesai !== '') ? $filterTglSelesai : null;
+    try {
+        $stmtSp = $pdo->prepare("CALL sp_rekap_kategori_penjualan(?, ?)");
+        $stmtSp->execute([$tglMulaiParam, $tglSelesaiParam]);
+        $rekapKategoriSP = $stmtSp->fetchAll(PDO::FETCH_ASSOC);
+        $stmtSp->closeCursor();
+    } catch (Throwable $e) {
+        // Fallback aman jika stored procedure belum di-import pada database lokal
+        $sumberRekapKategori = 'Query Agregasi SQL (GROUP BY + HAVING)';
+        $sqlKatFallback = "
+            SELECT
+                k.nama_kategori,
+                COUNT(DISTINCT p.id_penjualan)          AS jumlah_transaksi,
+                COALESCE(SUM(dp.jumlah), 0)             AS total_unit_terjual,
+                COALESCE(SUM(dp.subtotal), 0)           AS total_omzet,
+                COALESCE(ROUND(AVG(dp.subtotal), 2), 0) AS rata_rata_item,
+                COALESCE(MIN(dp.harga_jual_satuan), 0)  AS harga_terendah,
+                COALESCE(MAX(dp.harga_jual_satuan), 0)  AS harga_tertinggi
+            FROM detail_penjualan dp
+            JOIN penjualan     p ON p.id_penjualan = dp.id_penjualan
+            JOIN varian_barang v ON v.id_varian    = dp.id_varian
+            JOIN barang        b ON b.id_barang    = v.id_barang
+            JOIN kategori      k ON k.id_kategori  = b.id_kategori
+            WHERE 1=1
+        ";
+        $paramsKatFb = [];
+        if ($tglMulaiParam !== null) {
+            $sqlKatFallback .= " AND p.tanggal_penjualan >= ?";
+            $paramsKatFb[] = $tglMulaiParam;
+        }
+        if ($tglSelesaiParam !== null) {
+            $sqlKatFallback .= " AND p.tanggal_penjualan <= ?";
+            $paramsKatFb[] = $tglSelesaiParam;
+        }
+        $sqlKatFallback .= " GROUP BY k.id_kategori, k.nama_kategori HAVING SUM(dp.subtotal) > 0 ORDER BY total_omzet DESC";
+        $stmtFb = $pdo->prepare($sqlKatFallback);
+        $stmtFb->execute($paramsKatFb);
+        $rekapKategoriSP = $stmtFb->fetchAll(PDO::FETCH_ASSOC);
     }
 
     // CSV Export
@@ -836,6 +880,46 @@ require STOKTRACK_ROOT . '/views/layouts/header.php';
                         <td style="text-align: right; font-weight: 700; color: <?= (float)$dp['estimasi_laba'] >= 0 ? '#047857' : 'var(--danger)' ?>;">
                             <?= formatRupiah($dp['estimasi_laba']) ?>
                         </td>
+                    </tr>
+                <?php endforeach; ?>
+            </tbody>
+        </table>
+    </div>
+    <?php endif; ?>
+
+    <!-- Rekap Agregasi Kategori (Stored Procedure: COUNT, SUM, AVG, MIN, MAX + GROUP BY / HAVING) -->
+    <?php if (!empty($rekapKategoriSP)): ?>
+    <h3 style="font-size: 14px; font-weight: 700; color: var(--text-main); margin-top: 22px; margin-bottom: 4px; padding-top: 16px; border-top: 1px dashed var(--border-color);">
+        <?= icon('kategori', '', 15) ?> Ringkasan Penjualan per Kategori (Agregasi SQL)
+    </h3>
+    <p style="font-size: 12px; color: var(--text-secondary); margin-bottom: 10px;">
+        Sumber data: <code><?= e($sumberRekapKategori) ?></code> — metrik <code>COUNT</code>, <code>SUM</code>, <code>AVG</code>, <code>MIN</code>, <code>MAX</code> dengan <code>GROUP BY</code> &amp; <code>HAVING</code>.
+    </p>
+    <div class="table-responsive">
+        <table class="data-table">
+            <thead>
+                <tr>
+                    <th style="width: 40px; text-align: center;">No</th>
+                    <th>Kategori</th>
+                    <th style="text-align: center;">Transaksi (COUNT)</th>
+                    <th style="text-align: center;">Unit (SUM)</th>
+                    <th style="text-align: right;">Rata-rata Item (AVG)</th>
+                    <th style="text-align: right;">Harga Min</th>
+                    <th style="text-align: right;">Harga Max</th>
+                    <th style="text-align: right;">Total Omzet (SUM)</th>
+                </tr>
+            </thead>
+            <tbody>
+                <?php foreach ($rekapKategoriSP as $idx => $rk): ?>
+                    <tr>
+                        <td style="text-align: center; color: var(--text-secondary);"><?= $idx + 1 ?></td>
+                        <td><span class="badge-purple"><?= e($rk['nama_kategori']) ?></span></td>
+                        <td style="text-align: center;"><?= (int) $rk['jumlah_transaksi'] ?></td>
+                        <td style="text-align: center; font-weight: 700; color: var(--primary-dark);"><?= (int) $rk['total_unit_terjual'] ?> unit</td>
+                        <td style="text-align: right;"><?= formatRupiah($rk['rata_rata_item']) ?></td>
+                        <td style="text-align: right; font-size: 12.5px; color: var(--text-secondary);"><?= formatRupiah($rk['harga_terendah']) ?></td>
+                        <td style="text-align: right; font-size: 12.5px; color: var(--text-secondary);"><?= formatRupiah($rk['harga_tertinggi']) ?></td>
+                        <td style="text-align: right; font-weight: 700; color: #059669;"><?= formatRupiah($rk['total_omzet']) ?></td>
                     </tr>
                 <?php endforeach; ?>
             </tbody>
